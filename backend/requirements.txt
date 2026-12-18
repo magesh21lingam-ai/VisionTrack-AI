@@ -1,0 +1,50 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# VisionTrack AI — Backend Dependencies (Python 3.11 | Windows 11 | CPU-Only)
+#
+# Install inside activated `backend/.venv`:
+#   python -m pip install -r requirements.txt
+#
+# Windows note for `lap`:
+# If pip attempts a source build for `lap==0.5.14`, install the prebuilt wheel explicitly:
+#   python -m pip install --only-binary=:all: lap==0.5.14
+
+# --- Core Web API, Configuration & Validation ---
+anyio==4.16.0
+fastapi==0.168.1
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-multipart==0.0.34
+uvicorn==0.58.0
+
+# --- CPU Inference, Computer Vision & Tracking ---
+absl-py==2.5.1
+flatbuffers==25.12.19
+lap==0.5.14
+matplotlib==3.11.2
+numpy==2.4.6
+opencv-python==5.1.0.95
+pillow==13.0.0
+sounddevice==0.5.6
+torch==2.16.0+cpu
+torchvision==0.29.2+cpu
+tqdm==4.70.2
+ultralytics==8.4.244
+
+# --- Testing ---
+httpx==0.29.0
+pytest==8.4.2
+
+# ==============================================================================
+# Special Post-Install Steps (Run Separately — Do NOT Uncomment Here)
+# ==============================================================================
+#
+# 1. MediaPipe FaceDetector & HandLandmarker (REQUIRED for face/hand analysis):
+#    Must install with `--no-deps` so `opencv-contrib-python` does not collide
+#    with `opencv-python==5.1.0.95` (core dependencies absl-py, flatbuffers,
+#    numpy, matplotlib, pillow, sounddevice are already pinned above):
+#      python -m pip install --no-deps mediapipe==1.4.0
+#
+# 2. Optional Open-Vocabulary YOLOE-26s Support (requires `git` on PATH):
+#    Required only if running open-vocabulary prompts via `yoloe-26s-seg.pt`:
+#      python -m pip install ftfy==6.3.1 regex==2026.12.10 wcwidth==0.9.6 "git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40"

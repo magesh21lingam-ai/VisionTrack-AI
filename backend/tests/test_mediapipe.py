@@ -1,0 +1,330 @@
+"""Tests for Stage 8 MediaPipe Tasks face detection/privacy blur and hand/finger analysis."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import BACKEND_DIR, Settings, get_settings
+from app.main import create_app
+from app.schemas.detection import BoundingBox
+from app.schemas.mediapipe_tasks import LandmarkPoint
+from app.services.mediapipe_service import (
+    HAND_LANDMARK_NAMES,
+    apply_face_blur,
+    classify_finger_states,
+    draw_hand_skeleton,
+)
+
+
+def _build_stage8_settings(tmp_path: Path, *, models_dir: Path | None = None) -> Settings:
+    storage_root = tmp_path / "storage"
+    return Settings(
+        storage_root=storage_root,
+        uploads_dir=storage_root / "uploads",
+        outputs_dir=storage_root / "outputs",
+        reports_dir=storage_root / "reports",
+        temp_dir=storage_root / "temp",
+        models_dir=models_dir if models_dir is not None else (tmp_path / "models"),
+        max_active_models=1,
+    )
+
+
+def _encode_textured_png(width: int = 160, height: int = 160) -> bytes:
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    for y in range(0, height, 8):
+        for x in range(0, width, 8):
+            img[y : y + 8, x : x + 8] = (225, 225, 225) if ((x // 8 + y // 8) % 2 == 0) else (35, 35, 35)
+    ok, encoded = cv2.imencode(".png", img)
+    assert ok
+    return encoded.tobytes()
+
+
+def _minimal_mp4_bytes() -> bytes:
+    return b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + b"\x00" * 16
+
+
+@pytest.fixture
+def isolated_mediapipe_app(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
+    test_settings = _build_stage8_settings(tmp_path)
+    test_settings.ensure_directories()
+    application = create_app()
+    application.dependency_overrides[get_settings] = lambda: test_settings
+    with TestClient(application) as client:
+        yield client, test_settings
+    application.dependency_overrides.clear()
+
+
+def test_mediapipe_routes_validation_and_missing_models(
+    isolated_mediapipe_app: tuple[TestClient, Settings],
+) -> None:
+    client, _settings = isolated_mediapipe_app
+
+    # Unknown media_id -> 404
+    assert (
+        client.post(
+            "/api/v1/face/analyze",
+            json={"media_id": "00000000000000000000000000000000"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/v1/hands/analyze",
+            json={"media_id": "00000000000000000000000000000000"},
+        ).status_code
+        == 404
+    )
+
+    # Video media_id -> 400
+    vid_res = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("clip.mp4", _minimal_mp4_bytes(), "video/mp4")},
+    )
+    assert vid_res.status_code == 201
+    video_id = vid_res.json()["media_id"]
+
+    assert client.post("/api/v1/face/analyze", json={"media_id": video_id}).status_code == 400
+    assert client.post("/api/v1/hands/analyze", json={"media_id": video_id}).status_code == 400
+
+    # Field validation -> 422
+    assert (
+        client.post(
+            "/api/v1/face/analyze",
+            json={"media_id": video_id, "blur_strength": 30},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/face/analyze",
+            json={"media_id": video_id, "min_detection_confidence": 0.0},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/hands/analyze",
+            json={"media_id": video_id, "num_hands": 0},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/hands/analyze",
+            json={"media_id": video_id, "num_hands": 5},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/hands/analyze",
+            json={"media_id": video_id, "min_hand_detection_confidence": 1.5},
+        ).status_code
+        == 422
+    )
+
+    # Missing model artifacts -> 503
+    img_res = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("frame.png", _encode_textured_png(), "image/png")},
+    )
+    assert img_res.status_code == 201
+    image_id = img_res.json()["media_id"]
+
+    assert client.post("/api/v1/face/analyze", json={"media_id": image_id}).status_code == 503
+    assert client.post("/api/v1/hands/analyze", json={"media_id": image_id}).status_code == 503
+
+
+def test_apply_face_blur_gaussian_and_pixelate() -> None:
+    base = np.zeros((100, 100, 3), dtype=np.uint8)
+    for y in range(0, 100, 4):
+        for x in range(0, 100, 4):
+            base[y : y + 4, x : x + 4] = (240, 240, 240) if ((x // 4 + y // 4) % 2 == 0) else (20, 20, 20)
+    original_copy = base.copy()
+    bbox = BoundingBox(x1=20.0, y1=20.0, x2=70.0, y2=70.0)
+
+    for style in ("gaussian", "pixelate"):
+        blurred = apply_face_blur(base, bbox, blur_style=style, blur_strength=31)  # type: ignore[arg-type]
+        assert blurred.shape == base.shape
+        assert blurred.dtype == base.dtype
+        assert np.array_equal(base, original_copy)
+        # Inside bbox modified
+        assert not np.array_equal(blurred[20:70, 20:70], base[20:70, 20:70])
+        # Outside bbox unchanged
+        assert np.array_equal(blurred[:20, :], base[:20, :])
+        assert np.array_equal(blurred[70:, :], base[70:, :])
+        assert np.array_equal(blurred[:, :20], base[:, :20])
+        assert np.array_equal(blurred[:, 70:], base[:, 70:])
+
+
+def test_classify_finger_states_open_hand_and_curled_fist() -> None:
+    # Open hand facing camera: wrist at bottom, fingers extending upward, thumb out left
+    open_landmarks = [
+        (100.0, 200.0),  # 0 WRIST
+        (80.0, 185.0),   # 1 THUMB_CMC
+        (65.0, 165.0),   # 2 THUMB_MCP
+        (55.0, 145.0),   # 3 THUMB_IP
+        (30.0, 125.0),   # 4 THUMB_TIP (farther from pinky_mcp 130,145 than IP)
+        (80.0, 140.0),   # 5 INDEX_MCP
+        (78.0, 115.0),   # 6 INDEX_PIP
+        (76.0, 95.0),    # 7 INDEX_DIP
+        (75.0, 75.0),    # 8 INDEX_TIP
+        (98.0, 135.0),   # 9 MIDDLE_MCP
+        (98.0, 108.0),   # 10 MIDDLE_PIP
+        (98.0, 85.0),    # 11 MIDDLE_DIP
+        (98.0, 62.0),    # 12 MIDDLE_TIP
+        (115.0, 140.0),  # 13 RING_MCP
+        (117.0, 115.0),  # 14 RING_PIP
+        (118.0, 94.0),   # 15 RING_DIP
+        (119.0, 74.0),   # 16 RING_TIP
+        (130.0, 145.0),  # 17 PINKY_MCP
+        (133.0, 125.0),  # 18 PINKY_PIP
+        (135.0, 108.0),  # 19 PINKY_DIP
+        (137.0, 90.0),   # 20 PINKY_TIP
+    ]
+    open_states = classify_finger_states(open_landmarks)
+    assert len(open_states) == 5
+    assert all(item.status == "extended" for item in open_states)
+
+    # Curled fist: tips tucked closer to wrist than PIPs; thumb tip tucked near pinky_mcp
+    curled_landmarks = [
+        (100.0, 200.0),  # 0 WRIST
+        (80.0, 185.0),   # 1 THUMB_CMC
+        (75.0, 165.0),   # 2 THUMB_MCP
+        (80.0, 150.0),   # 3 THUMB_IP
+        (110.0, 150.0),  # 4 THUMB_TIP (closer to pinky_mcp 130,145 than IP 80,150)
+        (80.0, 140.0),   # 5 INDEX_MCP
+        (80.0, 120.0),   # 6 INDEX_PIP
+        (82.0, 145.0),   # 7 INDEX_DIP
+        (84.0, 165.0),   # 8 INDEX_TIP
+        (98.0, 135.0),   # 9 MIDDLE_MCP
+        (98.0, 115.0),   # 10 MIDDLE_PIP
+        (98.0, 142.0),   # 11 MIDDLE_DIP
+        (98.0, 165.0),   # 12 MIDDLE_TIP
+        (115.0, 140.0),  # 13 RING_MCP
+        (115.0, 120.0),  # 14 RING_PIP
+        (115.0, 145.0),  # 15 RING_DIP
+        (115.0, 166.0),  # 16 RING_TIP
+        (130.0, 145.0),  # 17 PINKY_MCP
+        (130.0, 125.0),  # 18 PINKY_PIP
+        (128.0, 148.0),  # 19 PINKY_DIP
+        (126.0, 168.0),  # 20 PINKY_TIP
+    ]
+    curled_states = classify_finger_states(curled_landmarks)
+    assert len(curled_states) == 5
+    assert all(item.status == "curled" for item in curled_states)
+
+
+def test_draw_hand_skeleton_preserves_shape_and_dtype() -> None:
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    landmarks = [
+        LandmarkPoint(
+            index=idx,
+            name=HAND_LANDMARK_NAMES[idx],
+            x=0.3 + (idx % 5) * 0.05,
+            y=0.8 - (idx // 5) * 0.12,
+            z=0.0,
+            px_x=96 + (idx % 5) * 16,
+            px_y=192 - (idx // 5) * 28,
+        )
+        for idx in range(21)
+    ]
+
+    rendered = draw_hand_skeleton(frame, landmarks, handedness_label="Right (5/5)")
+    assert rendered.shape == frame.shape
+    assert rendered.dtype == frame.dtype
+    assert np.array_equal(frame, np.zeros((240, 320, 3), dtype=np.uint8))
+    assert not np.array_equal(rendered, frame)
+
+
+def test_real_mediapipe_face_and_hand_end_to_end_and_model_eviction(tmp_path: Path) -> None:
+    real_models_dir = (BACKEND_DIR / "models").resolve()
+    face_model = real_models_dir / "blaze_face_short_range.tflite"
+    hand_model = real_models_dir / "hand_landmarker.task"
+    if not face_model.is_file() or not hand_model.is_file():
+        pytest.skip("MediaPipe face/hand model weights are absent.")
+
+    test_settings = _build_stage8_settings(tmp_path, models_dir=real_models_dir)
+    test_settings.ensure_directories()
+    application = create_app()
+    application.dependency_overrides[get_settings] = lambda: test_settings
+
+    original_bytes = _encode_textured_png(160, 160)
+
+    try:
+        with TestClient(application) as client:
+            up = client.post(
+                "/api/v1/media/upload",
+                files={"file": ("subject.png", original_bytes, "image/png")},
+            )
+            assert up.status_code == 201
+            uploaded = up.json()
+            media_id = uploaded["media_id"]
+            original_upload_path = test_settings.uploads_dir / uploaded["stored_filename"]
+
+            # 1. FaceDetector with privacy blur
+            face_res = client.post(
+                "/api/v1/face/analyze",
+                json={"media_id": media_id, "blur_faces": True, "blur_style": "gaussian"},
+            )
+            assert face_res.status_code == 200
+            face_data = face_res.json()
+            assert face_data["media_id"] == media_id
+            assert face_data["blurred"] is True
+            assert face_data["blur_style"] == "gaussian"
+            assert face_data["face_count"] == len(face_data["faces"])
+            assert face_data["inference_ms"] > 0.0
+            assert face_data["annotated_url"].startswith("/api/v1/files/outputs/")
+            assert "face recognition" in face_data["caveat"].lower()
+
+            face_img = client.get(face_data["annotated_url"])
+            assert face_img.status_code == 200
+            assert face_img.content.startswith(b"\xff\xd8\xff")
+            assert original_upload_path.read_bytes() == original_bytes
+
+            face_report = client.get(f"/api/v1/reports/{face_data['report_id']}")
+            assert face_report.status_code == 200
+            assert face_report.json()["report_type"] == "face_detection"
+
+            health_after_face = client.get("/api/v1/health").json()
+            assert health_after_face["loaded_models"] == ["mediapipe_face"]
+
+            # 2. HandLandmarker immediately after -> evicts mediapipe_face (MAX_ACTIVE_MODELS=1)
+            hand_res = client.post(
+                "/api/v1/hands/analyze",
+                json={"media_id": media_id, "num_hands": 2},
+            )
+            assert hand_res.status_code == 200
+            hand_data = hand_res.json()
+            assert hand_data["media_id"] == media_id
+            assert hand_data["hand_count"] == len(hand_data["hands"])
+            assert hand_data["inference_ms"] > 0.0
+            assert hand_data["annotated_url"].startswith("/api/v1/files/outputs/")
+            assert "handedness" in hand_data["caveat"].lower()
+
+            hand_img = client.get(hand_data["annotated_url"])
+            assert hand_img.status_code == 200
+            assert hand_img.content.startswith(b"\xff\xd8\xff")
+
+            hand_report = client.get(f"/api/v1/reports/{hand_data['report_id']}")
+            assert hand_report.status_code == 200
+            assert hand_report.json()["report_type"] == "hand_landmarks"
+
+            health_after_hand = client.get("/api/v1/health").json()
+            assert health_after_hand["loaded_models"] == ["mediapipe_hand"]
+
+            # 3. Reconfigure HandLandmarker options -> recreates cleanly under MAX_ACTIVE_MODELS=1
+            hand_res_reconf = client.post(
+                "/api/v1/hands/analyze",
+                json={"media_id": media_id, "num_hands": 1},
+            )
+            assert hand_res_reconf.status_code == 200
+            assert client.get("/api/v1/health").json()["loaded_models"] == ["mediapipe_hand"]
+    finally:
+        application.dependency_overrides.clear()

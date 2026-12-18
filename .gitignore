@@ -1,0 +1,58 @@
+# Python / Backend
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+*.egg-info/
+.venv/
+backend/.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.local
+backend/.env
+frontend/.env
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Model Weights, Encoders & Scratch Artifacts
+backend/models/*.pt
+backend/models/*.onnx
+backend/models/*.task
+backend/models/*.tflite
+backend/models/*.pth
+backend/models/*.bin
+backend/mobileclip2_b.ts
+backend/yoloe_test.jpg
+
+# Local Runtime Media Storage, Alerts & Logs
+backend/storage/uploads/*
+!backend/storage/uploads/.gitkeep
+backend/storage/outputs/*
+!backend/storage/outputs/.gitkeep
+backend/storage/reports/*
+!backend/storage/reports/.gitkeep
+backend/storage/metadata/*
+!backend/storage/metadata/.gitkeep
+backend/storage/alerts/*
+!backend/storage/alerts/.gitkeep
+backend/storage/temp/*
+!backend/storage/temp/.gitkeep
+*.log
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
