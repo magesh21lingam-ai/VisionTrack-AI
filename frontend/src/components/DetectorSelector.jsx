@@ -18,6 +18,8 @@ export default function DetectorSelector({
   customClassesText,
   onChangeCustomClasses,
   isVideo = false,
+  includeHybrid = false,
+  includeAllInOne = false,
 }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -29,7 +31,16 @@ export default function DetectorSelector({
             value={detectorModel}
             onChange={(e) => onChangeModel(e.target.value)}
           >
+            {includeAllInOne && (
+              <option value="all_in_one">
+                All-in-One · Mark Everything (Clear + Blurred + Faces + Hands)
+              </option>
+            )}
+            {includeHybrid && (
+              <option value="hybrid">Hybrid · Smart Merge (YOLO26n + YOLOE-26s Prompt-Free)</option>
+            )}
             <option value="yolo26n">YOLO26n · Fast COCO</option>
+            <option value="yoloe26s_pf">YOLOE-26s Prompt-Free · 4,585 classes</option>
             <option value="yoloe26s">YOLOE-26s · Custom Prompts</option>
           </select>
         </label>
@@ -47,6 +58,31 @@ export default function DetectorSelector({
           </label>
         )}
       </div>
+
+      {detectorModel === 'all_in_one' && (
+        <div className="banner banner-info">
+          <span>
+            <strong>All-in-One Composite Scan (CPU Mode):</strong> Runs <span className="mono">YOLO26n</span>, optional <span className="mono">YOLOE-26s Prompt-Free</span>, and optional <span className="mono">MediaPipe</span> faces &amp; hands sequentially (<span className="mono">MAX_ACTIVE_MODELS=1</span>) and marks all detections onto one output image.
+          </span>
+        </div>
+      )}
+
+      {detectorModel === 'hybrid' && (
+        <div className="banner banner-info">
+          <span>
+            <strong>Hybrid Smart Merge (CPU Mode):</strong> Runs <span className="mono">YOLO26n</span> first and <span className="mono">YOLOE-26s Prompt-Free</span> second (<span className="mono">MAX_ACTIVE_MODELS=1</span>), keeping all COCO boxes and adding non-overlapping open-vocab detections.
+          </span>
+        </div>
+      )}
+
+      {detectorModel === 'yoloe26s_pf' && (
+        <div className="banner banner-info">
+          <span>
+            <strong>YOLOE-26s Prompt-Free (4,585 Classes · CPU Mode):</strong> Uses a built-in 4,585-class vocabulary without text prompts (slower than <span className="mono">YOLO26n</span>
+            {isVideo ? ' — consider frame_stride=2 or 3 for faster video runs' : ''}; loads <span className="mono">backend/models/yoloe-26s-seg-pf.pt</span> on first use).
+          </span>
+        </div>
+      )}
 
       {detectorModel === 'yoloe26s' && (
         <div className="banner banner-info">

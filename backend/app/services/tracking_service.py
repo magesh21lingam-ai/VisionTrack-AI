@@ -26,6 +26,7 @@ from app.schemas.tracking import (
 )
 from app.services.detector_loader import (
     YOLOE_CAVEAT,
+    YOLOE_PF_CAVEAT,
     detector_model_key_and_filename,
     load_detector_for_request,
     resolve_detector_weights_path,
@@ -510,6 +511,8 @@ class TrackingService:
         notes: list[str] = [_BYTETRACK_CAVEAT]
         if request.detector_model == "yoloe26s":
             notes.append(YOLOE_CAVEAT)
+        elif request.detector_model == "yoloe26s_pf":
+            notes.append(YOLOE_PF_CAVEAT)
         if request.frame_stride > 1:
             notes.append(
                 f"frame_stride={request.frame_stride} was used; skipping frames reduces effective "

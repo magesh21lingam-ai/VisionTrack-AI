@@ -8,10 +8,18 @@ from fastapi import APIRouter, Depends
 
 from app.core.config import Settings, get_settings
 from app.core.model_manager import ModelManager, get_model_manager
-from app.schemas.detection import ImageAnalysisRequest, ImageAnalysisResponse
+from app.schemas.detection import (
+    AnalyzeAllRequest,
+    AnalyzeAllResponse,
+    ImageAnalysisRequest,
+    ImageAnalysisResponse,
+)
+from app.services.color_service import ColorService
 from app.services.detection_service import DetectionService
+from app.services.mediapipe_service import MediaPipeService
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
+from app.services.visibility_service import VisibilityService
 
 router = APIRouter(prefix="/image", tags=["Image Analysis"])
 
@@ -44,3 +52,30 @@ def analyze_image(
 ) -> ImageAnalysisResponse:
     """Execute synchronous CPU image detection in FastAPI's threadpool."""
     return detection_service.analyze_image(payload)
+
+
+@router.post(
+    "/analyze-all",
+    response_model=AnalyzeAllResponse,
+    summary="Run unified sequential image analysis (clear + faint + faces + hands + visibility + colour)",
+    description=(
+        "Sequentially runs YOLO26n, optional YOLOE-26s Prompt-Free, MediaPipe FaceDetector and "
+        "HandLandmarker, visibility assessment, and HSV colour analysis while respecting MAX_ACTIVE_MODELS=1, "
+        "rendering all kept detections onto one composite annotated output image."
+    ),
+)
+def analyze_image_all(
+    payload: AnalyzeAllRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+    model_manager: Annotated[ModelManager, Depends(get_model_manager)],
+    detection_service: Annotated[DetectionService, Depends(get_detection_service)],
+) -> AnalyzeAllResponse:
+    """Execute the sequential all-in-one CPU image pipeline in FastAPI's threadpool."""
+    storage = StorageService(settings)
+    reports = ReportService(settings)
+    return detection_service.analyze_all(
+        payload,
+        mediapipe_service=MediaPipeService(settings, model_manager, storage, reports),
+        visibility_service=VisibilityService(settings, storage, reports),
+        color_service=ColorService(settings, storage, reports),
+    )

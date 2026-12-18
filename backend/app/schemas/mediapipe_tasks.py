@@ -64,6 +64,8 @@ class HandAnalyzeRequest(BaseModel):
     min_hand_presence_confidence: float = Field(default=0.5, gt=0.0, le=1.0)
     min_tracking_confidence: float = Field(default=0.5, gt=0.0, le=1.0)
     save_annotated: bool = True
+    include_yoloe_hand_fallback: bool = False
+    fallback_conf: float = Field(default=0.08, ge=0.05, le=0.90)
 
 
 class LandmarkPoint(BaseModel):
@@ -96,6 +98,15 @@ class HandDetectionItem(BaseModel):
     extended_count: int = Field(ge=0, le=5)
 
 
+class FallbackHandBox(BaseModel):
+    """Bounding-box-only blurred or distant hand recovered via YOLOE-26s without landmarks."""
+
+    class_name: str = "hand"
+    confidence: float = Field(ge=0.0, le=1.0)
+    bbox: BoundingBox
+    source: str = "yoloe26s_hand"
+
+
 class HandAnalyzeResponse(BaseModel):
     """Structured MediaPipe HandLandmarker analysis output."""
 
@@ -105,6 +116,10 @@ class HandAnalyzeResponse(BaseModel):
     image_height: int = Field(ge=1)
     hand_count: int = Field(ge=0)
     hands: list[HandDetectionItem] = Field(default_factory=list)
+    fallback_hand_count: int = Field(default=0, ge=0)
+    fallback_hand_boxes: list[FallbackHandBox] = Field(default_factory=list)
+    yoloe_fallback_used: bool = False
+    warnings: list[str] = Field(default_factory=list)
     inference_ms: float = Field(gt=0.0)
     annotated_url: str | None = None
     caveat: str

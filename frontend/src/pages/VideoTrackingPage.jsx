@@ -474,7 +474,10 @@ export default function VideoTrackingPage({
 
           <label className="field">
             <span className="field-label">
-              Frame Stride (1–{mode === 'video_detection' ? 30 : 10})
+              <span>Frame Stride (1–{mode === 'video_detection' ? 30 : 10})</span>
+              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                {mode === 'video_detection' ? 'max 30 (detection)' : 'max 10 (tracking)'}
+              </span>
             </span>
             <input
               className="input mono"
@@ -484,6 +487,11 @@ export default function VideoTrackingPage({
               value={frameStride}
               onChange={(e) => setFrameStride(Number(e.target.value))}
             />
+            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+              {mode === 'video_detection'
+                ? 'Detection allows up to 30; tracking caps at 10 to preserve ByteTrack motion.'
+                : 'Capped at 10 on tracking tabs to preserve ByteTrack motion association.'}
+            </span>
           </label>
 
           <label className="field">
@@ -518,7 +526,7 @@ export default function VideoTrackingPage({
               checked={useNms}
               onChange={(e) => setUseNms(e.target.checked)}
             />
-            <span>Use NMS ({useNms ? 'ON' : 'OFF = NMS-free head'})</span>
+            <span>Use NMS ({useNms ? 'one-to-many + NMS' : 'OFF = NMS-free head'})</span>
           </label>
         </div>
 
@@ -568,7 +576,7 @@ export default function VideoTrackingPage({
                   value={selectorType}
                   onChange={(e) => setSelectorType(e.target.value)}
                 >
-                  <option value="roi_bbox">Draw / Enter ROI Box (x1, y1, x2, y2)</option>
+                  <option value="roi_bbox">ROI Box (x1, y1, x2, y2)</option>
                   <option value="track_id">Existing ByteTrack Track ID</option>
                 </select>
               </label>

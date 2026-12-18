@@ -15,11 +15,12 @@ from uuid import uuid4
 from app.core.config import Settings
 from app.core.exceptions import ServiceUnavailableError, VisionTrackError
 from app.core.model_manager import ModelManager
-from app.schemas.detection import BoundingBox
+from app.schemas.detection import BoundingBox, DetectionItem
 from app.schemas.mediapipe_tasks import (
     FaceAnalyzeRequest,
     FaceAnalyzeResponse,
     FaceDetectionItem,
+    FallbackHandBox,
     FingerState,
     FingerStatus,
     HandAnalyzeRequest,
@@ -27,9 +28,10 @@ from app.schemas.mediapipe_tasks import (
     HandDetectionItem,
     LandmarkPoint,
 )
+from app.services.detector_loader import derive_hand_bbox_from_landmarks, run_yoloe_hand_fallback
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
-from app.utils.image_ops import load_uploaded_bgr_image
+from app.utils.image_ops import draw_detections_overlay, load_uploaded_bgr_image
 
 if TYPE_CHECKING:
     import numpy as np
@@ -497,6 +499,66 @@ class MediaPipeService:
                 )
                 canvas = draw_hand_skeleton(canvas, landmarks, handedness_label=overlay_label)
 
+        fallback_hand_boxes: list[FallbackHandBox] = []
+        yoloe_fallback_used = False
+        warnings: list[str] = []
+        total_ms = inference_ms
+        if request.include_yoloe_hand_fallback:
+            record = self._storage.get_record(request.media_id)
+            input_path = self._storage.resolve_file_path("uploads", record.stored_filename)
+            mp_hand_boxes = [
+                box
+                for box in (
+                    derive_hand_bbox_from_landmarks(hand.landmarks, img_w, img_h)
+                    for hand in hands
+                )
+                if box is not None
+            ]
+            try:
+                kept_fallback_dets, fallback_ms = run_yoloe_hand_fallback(
+                    settings=self._settings,
+                    model_manager=self._model_manager,
+                    input_path=input_path,
+                    existing_hand_boxes=mp_hand_boxes,
+                    conf=request.fallback_conf,
+                    imgsz=960,
+                    iou_threshold=0.50,
+                    use_nms=True,
+                    dedup_iou=0.40,
+                )
+                total_ms = max(round(inference_ms + fallback_ms, 3), 0.001)
+                yoloe_fallback_used = True
+                for det in kept_fallback_dets:
+                    fallback_hand_boxes.append(
+                        FallbackHandBox(
+                            class_name="hand",
+                            confidence=det.confidence,
+                            bbox=det.bbox,
+                            source="yoloe26s_hand",
+                        )
+                    )
+                if canvas is not None and kept_fallback_dets:
+                    draw_items = [
+                        DetectionItem(
+                            class_id=det.class_id,
+                            class_name="hand",
+                            confidence=det.confidence,
+                            bbox=det.bbox,
+                            source="yoloe26s_hand",
+                            tier="low_conf",
+                        )
+                        for det in kept_fallback_dets
+                    ]
+                    canvas = draw_detections_overlay(
+                        canvas,
+                        [],
+                        low_conf_detections=draw_items,
+                        include_low_conf=True,
+                    )
+            except Exception as exc:
+                logger.warning("HandLandmarker YOLOE-26s hand fallback skipped: %s", exc)
+                warnings.append(f"YOLOE-26s hand box fallback unavailable ({exc}).")
+
         report_id = uuid4().hex
         annotated_url: str | None = None
         if canvas is not None:
@@ -513,7 +575,11 @@ class MediaPipeService:
             image_height=img_h,
             hand_count=len(hands),
             hands=hands,
-            inference_ms=inference_ms,
+            fallback_hand_count=len(fallback_hand_boxes),
+            fallback_hand_boxes=fallback_hand_boxes,
+            yoloe_fallback_used=yoloe_fallback_used,
+            warnings=warnings,
+            inference_ms=total_ms,
             annotated_url=annotated_url,
             caveat=_HAND_CAVEAT,
             created_at=created_at,
@@ -524,6 +590,7 @@ class MediaPipeService:
             {
                 "report_type": "hand_landmarks",
                 "num_hands": request.num_hands,
+                "include_yoloe_hand_fallback": request.include_yoloe_hand_fallback,
                 **response.model_dump(),
             },
         )
@@ -533,6 +600,7 @@ class MediaPipeService:
                 "report_id": report_id,
                 "media_id": request.media_id,
                 "hand_count": len(hands),
+                "fallback_hand_count": len(fallback_hand_boxes),
             },
         )
         return response

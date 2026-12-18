@@ -328,3 +328,165 @@ def test_real_mediapipe_face_and_hand_end_to_end_and_model_eviction(tmp_path: Pa
             assert client.get("/api/v1/health").json()["loaded_models"] == ["mediapipe_hand"]
     finally:
         application.dependency_overrides.clear()
+
+
+def test_hands_analyze_yoloe_fallback_sequential_dedup_and_default_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import torch
+    from app.core.model_manager import ModelManager, get_model_manager
+    from app.schemas.mediapipe_tasks import HandAnalyzeRequest
+
+    assert HandAnalyzeRequest(media_id="x").include_yoloe_hand_fallback is False
+    assert HandAnalyzeRequest(media_id="x").fallback_conf == 0.08
+
+    test_settings = _build_stage8_settings(tmp_path)
+    test_settings.ensure_directories()
+    test_settings.models_dir.mkdir(parents=True, exist_ok=True)
+    (test_settings.models_dir / test_settings.mediapipe_hand_model).write_bytes(b"stub-hand-task")
+    (tmp_path / "mobileclip2_b.ts").write_bytes(b"stub-clip")
+
+    manager = ModelManager(test_settings)
+    application = create_app()
+    application.dependency_overrides[get_settings] = lambda: test_settings
+    application.dependency_overrides[get_model_manager] = lambda: manager
+
+    events: list[tuple[str, int]] = []
+    set_classes_calls: list[list[str]] = []
+    predict_imgsz_calls: list[int] = []
+    hand_lms = [SimpleNamespace(x=0.25 + (i % 5) * 0.03, y=0.25 + (i // 5) * 0.03, z=0.0) for i in range(21)]
+
+    class _FakeHandLandmarker:
+        def detect(self, _mp_image: object) -> SimpleNamespace:
+            events.append(("mediapipe_detect", len(manager.loaded_models())))
+            return SimpleNamespace(
+                hand_landmarks=[hand_lms],
+                handedness=[[SimpleNamespace(category_name="Left", score=0.94)]],
+            )
+
+        def close(self) -> None:
+            events.append(("mediapipe_close", len(manager.loaded_models())))
+
+    class _FakeBoxes:
+        def __init__(self, rows: list[tuple[list[float], int, float]]) -> None:
+            self.xyxy = torch.tensor([r[0] for r in rows], dtype=torch.float32)
+            self.cls = torch.tensor([r[1] for r in rows], dtype=torch.float32)
+            self.conf = torch.tensor([r[2] for r in rows], dtype=torch.float32)
+
+        def __len__(self) -> int:
+            return int(self.xyxy.shape[0])
+
+    class _FakeYOLOE:
+        def __init__(self, _path: str) -> None:
+            self.predictor = None
+            self.names = {0: "0"}
+
+        def set_classes(self, classes: list[str]) -> None:
+            set_classes_calls.append(list(classes))
+            self.names = {idx: name for idx, name in enumerate(classes)}
+
+        def predict(self, source: str, **kwargs: object) -> list[SimpleNamespace]:
+            events.append(("yoloe_predict", len(manager.loaded_models())))
+            predict_imgsz_calls.append(int(kwargs["imgsz"]))
+            img = cv2.imread(source, cv2.IMREAD_COLOR)
+            # MediaPipe hand spans roughly x=[38..62], y=[38..62] on 160x160 image
+            return [
+                SimpleNamespace(
+                    orig_img=img,
+                    orig_shape=(img.shape[0], img.shape[1]),
+                    names=self.names,
+                    boxes=_FakeBoxes(
+                        [
+                            ([39.0, 39.0, 61.0, 61.0], 0, 0.52),   # overlaps MediaPipe -> dropped
+                            ([110.0, 100.0, 145.0, 138.0], 0, 0.14), # blurred second hand -> kept
+                        ]
+                    ),
+                )
+            ]
+
+    from mediapipe.tasks.python import vision
+
+    monkeypatch.setattr(
+        vision.HandLandmarker,
+        "create_from_options",
+        lambda *_args, **_kwargs: _FakeHandLandmarker(),
+    )
+    monkeypatch.setattr("ultralytics.YOLOE", _FakeYOLOE)
+    monkeypatch.setattr("app.services.detector_loader._resolve_mobileclip_dir", lambda: tmp_path)
+
+    try:
+        with TestClient(application) as client:
+            up = client.post(
+                "/api/v1/media/upload",
+                files={"file": ("hands.png", _encode_textured_png(160, 160), "image/png")},
+            )
+            assert up.status_code == 201
+            media_id = up.json()["media_id"]
+
+            # 1. Invalid fallback_conf -> 422
+            bad_req = client.post(
+                "/api/v1/hands/analyze",
+                json={"media_id": media_id, "include_yoloe_hand_fallback": True, "fallback_conf": 0.01},
+            )
+            assert bad_req.status_code == 422
+
+            # 2. Default include_yoloe_hand_fallback=False leaves fallback off
+            default_res = client.post("/api/v1/hands/analyze", json={"media_id": media_id})
+            assert default_res.status_code == 200
+            default_body = default_res.json()
+            assert default_body["hand_count"] == 1
+            assert default_body["fallback_hand_count"] == 0
+            assert default_body["fallback_hand_boxes"] == []
+            assert default_body["yoloe_fallback_used"] is False
+            assert set_classes_calls == []
+
+            # 3. Enabled fallback while weights are missing -> graceful warning, keeps MediaPipe result
+            missing_res = client.post(
+                "/api/v1/hands/analyze",
+                json={"media_id": media_id, "include_yoloe_hand_fallback": True},
+            )
+            assert missing_res.status_code == 200
+            missing_body = missing_res.json()
+            assert missing_body["hand_count"] == 1
+            assert missing_body["fallback_hand_count"] == 0
+            assert missing_body["yoloe_fallback_used"] is False
+            assert len(missing_body["warnings"]) == 1
+
+            # 4. Enabled fallback with weights present -> sequential swap, IoU dedup, box-only recovery
+            (test_settings.models_dir / "yoloe-26s-seg.pt").write_bytes(b"stub-yoloe")
+            events.clear()
+            fb_res = client.post(
+                "/api/v1/hands/analyze",
+                json={
+                    "media_id": media_id,
+                    "include_yoloe_hand_fallback": True,
+                    "fallback_conf": 0.08,
+                },
+            )
+            assert fb_res.status_code == 200
+            fb_body = fb_res.json()
+
+            assert set_classes_calls == [["hand"]]
+            assert predict_imgsz_calls == [960]
+            assert [name for name, _c in events] == [
+                "mediapipe_detect",
+                "mediapipe_close",
+                "yoloe_predict",
+            ]
+            assert all(count <= 1 for _name, count in events)
+
+            assert fb_body["hand_count"] == 1
+            assert len(fb_body["hands"]) == 1
+            assert fb_body["fallback_hand_count"] == 1
+            assert fb_body["yoloe_fallback_used"] is True
+            assert len(fb_body["fallback_hand_boxes"]) == 1
+            assert fb_body["fallback_hand_boxes"][0]["class_name"] == "hand"
+            assert fb_body["fallback_hand_boxes"][0]["source"] == "yoloe26s_hand"
+            assert fb_body["fallback_hand_boxes"][0]["confidence"] == pytest.approx(0.14, abs=1e-3)
+            assert fb_body["warnings"] == []
+            assert client.get(fb_body["annotated_url"]).status_code == 200
+    finally:
+        manager.unload_all()
+        application.dependency_overrides.clear()

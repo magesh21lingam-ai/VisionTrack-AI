@@ -114,7 +114,7 @@ export default function OverviewPage({ health, onNavigate }) {
           <div className="stat-value mono">{health ? health.status.toUpperCase() : 'OFFLINE'}</div>
           <div className="stat-sub">
             {health
-              ? `${health.app_env} · memory_mb: ${health.memory_mb ?? 'null'}`
+              ? `${health.app_env} · ${health.memory_mb != null ? `RAM: ${health.memory_mb} MB` : 'RAM: N/A'}`
               : 'Waiting for FastAPI on port 8000'}
           </div>
         </div>

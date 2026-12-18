@@ -89,6 +89,11 @@ export async function analyzeImage(payload) {
   return data;
 }
 
+export async function analyzeImageAll(payload) {
+  const { data } = await api.post('/image/analyze-all', payload);
+  return data;
+}
+
 export async function analyzeFaces(payload) {
   const { data } = await api.post('/face/analyze', payload);
   return data;

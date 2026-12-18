@@ -22,12 +22,14 @@ from app.schemas.video import FrameDetectionSummary, VideoAnalysisRequest
 from app.services.detection_service import DetectionService
 from app.services.detector_loader import (
     YOLOE_CAVEAT,
+    YOLOE_PF_CAVEAT,
     detector_model_key_and_filename,
     load_detector_for_request,
     resolve_detector_weights_path,
 )
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
+from app.utils.image_ops import draw_detections_overlay
 
 logger = logging.getLogger(__name__)
 
@@ -160,28 +162,8 @@ def select_video_writer(
 
 
 def _draw_detections_overlay(frame: Any, detections: list[DetectionItem]) -> Any:
-    """Render cached detection boxes onto a skipped frame without mutating the caller's array."""
-    import cv2
-
-    annotated = frame.copy()
-    for det in detections:
-        x1 = int(round(det.bbox.x1))
-        y1 = int(round(det.bbox.y1))
-        x2 = int(round(det.bbox.x2))
-        y2 = int(round(det.bbox.y2))
-        label = f"{det.class_name} {det.confidence:.2f}"
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 220, 120), 2)
-        cv2.putText(
-            annotated,
-            label,
-            (x1, max(16, y1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (0, 220, 120),
-            1,
-            cv2.LINE_AA,
-        )
-    return annotated
+    """Render color-coded detection boxes and label pills via shared OpenCV helper."""
+    return draw_detections_overlay(frame, detections)
 
 
 class VideoService:
@@ -354,9 +336,7 @@ class VideoService:
 
                     result = results[0]
                     detections, frame_counts = DetectionService.extract_detections(result)
-                    annotated_frame = result.plot()
-                    if (annotated_frame.shape[1], annotated_frame.shape[0]) != writer_frame_size:
-                        annotated_frame = cv2.resize(annotated_frame, writer_frame_size)
+                    annotated_frame = draw_detections_overlay(working_frame, detections)
 
                     timestamp_seconds = (
                         round(frame_index / metadata.fps, 3)
@@ -495,6 +475,8 @@ class VideoService:
         }
         if request.detector_model == "yoloe26s":
             report_payload["notes"] = [YOLOE_CAVEAT]
+        elif request.detector_model == "yoloe26s_pf":
+            report_payload["notes"] = [YOLOE_PF_CAVEAT]
         self._reports.save_report(active_report_id, report_payload)
 
         logger.info(

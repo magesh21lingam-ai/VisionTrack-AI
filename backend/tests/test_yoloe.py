@@ -200,3 +200,46 @@ def test_real_yoloe26s_image_detection_prompt_switching_and_eviction(tmp_path: P
                 assert health3["loaded_models"] == ["yolo26n"]
     finally:
         application.dependency_overrides.clear()
+
+
+def test_yoloe26s_prompt_free_loads_without_calling_set_classes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.model_manager import ModelManager
+    from app.services.detector_loader import load_detector_for_request
+
+    req = ImageAnalysisRequest(media_id="abc", detector_model="yoloe26s_pf")
+    assert req.detector_model == "yoloe26s_pf"
+    assert req.custom_classes is None
+
+    loaded_paths: list[str] = []
+
+    class _DummyPromptFreeYOLOE:
+        def __init__(self, weights_arg: str) -> None:
+            loaded_paths.append(weights_arg)
+            self.predictor = None
+            self.set_classes_called = False
+
+        def set_classes(self, *_args: object, **_kwargs: object) -> None:
+            self.set_classes_called = True
+            raise AssertionError("set_classes() must not be called on prompt-free checkpoints.")
+
+    import ultralytics
+
+    monkeypatch.setattr(ultralytics, "YOLOE", _DummyPromptFreeYOLOE)
+
+    test_settings = _build_yoloe_settings(tmp_path)
+    manager = ModelManager(test_settings)
+    model, model_key, filename = load_detector_for_request(
+        test_settings,
+        manager,
+        "yoloe26s_pf",
+        custom_classes=None,
+    )
+
+    assert model_key == "yoloe26s_pf"
+    assert filename == "yoloe-26s-seg-pf.pt"
+    assert loaded_paths == [str((test_settings.models_dir / "yoloe-26s-seg-pf.pt").resolve())]
+    assert model.set_classes_called is False
+    assert manager.loaded_models() == ["yoloe26s_pf"]
