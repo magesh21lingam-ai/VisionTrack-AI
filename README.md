@@ -1,247 +1,269 @@
 # VisionTrack AI
 
-**Local CPU Surveillance & Computer Vision Platform**
+**Intelligent Multi-Source Surveillance and Computer Vision Platform**
 
-VisionTrack AI is a modular, CPU-optimized computer vision and surveillance analytics web application built with **FastAPI**, **React + Vite**, **PyTorch CPU**, **Ultralytics YOLO26n / YOLOE-26s**, **ByteTrack**, **OpenCV**, and **MediaPipe Tasks API**. It is designed for deterministic image and recorded-video analysis (CCTV and drone footage) on resource-constrained hardware (**Windows 11, Python 3.11, AMD Ryzen 3 CPU, 8 GB RAM, integrated graphics, no NVIDIA CUDA GPU**).
-
-> **Engineering Principle — Strict Grounding & Human Accountability**
-> All detections, tracking IDs, trajectories, HSV colour estimates, visibility metrics, face/hand landmarks, and threat alerts come strictly from real local model inference and deterministic OpenCV/NumPy math. There are zero mock detections, zero synthetic charts, and zero unverified automated threat classifications.
+VisionTrack AI is a local-first, CPU-optimized computer vision web application built with **FastAPI** and **React + Vite**. It supports image analysis, frame-by-frame recorded video object detection, **ByteTrack** multi-object tracking, single-target focus tracking with appearance reacquisition, **MediaPipe** face and hand/finger analysis, scene visibility assessment, dominant colour filtering, and a **human-in-the-loop threat alert review queue**.
 
 ---
 
-## 1. System Architecture & Key Design Decisions
+## 1. Overview & Tech Stack
 
-Backend and frontend are strictly decoupled. Persistence uses **local filesystem storage** (`backend/storage/`) and atomic **JSON files**—with no PostgreSQL, Redis, Celery, cloud storage, or unnecessary microservices.
+Designed and verified for constrained Windows CPU hardware (**Windows 11**, **AMD Ryzen 3 CPU**, **8 GB RAM**, integrated AMD graphics, **no NVIDIA CUDA GPU**):
 
-```text
-+------------------------------------------------------------------------+
-|                        React + Vite Frontend (5173)                    |
-|  Overview · Media Library · Image Lab · Video & Tracking · Reports     |
-+------------------------------------+-----------------------------------+
-                                     | HTTP/REST (Axios: JSON + Multipart)
-+------------------------------------v-----------------------------------+
-|                     FastAPI Backend (Python 3.11 · 8000)               |
-|  /api/v1 Routers -> Pydantic v2 Schemas -> Structured Error Handlers   |
-+------------------------------------+-----------------------------------+
-                                     |
-+------------------------------------v-----------------------------------+
-|                        Service & Runtime Layer                         |
-|  - ModelManager (Lazy load, LRU eviction MAX_ACTIVE_MODELS=1, gc)      |
-|  - JobService (ThreadPoolExecutor max_workers=1, pause/resume/cancel)  |
-|  - DetectorLoader (yolo26n.pt default; optional yoloe-26s-seg.pt)      |
-|  - DetectionService · VideoService · TrackingService (ByteTrack)       |
-|  - TargetTrackingService (Track ID / ROI + HSV histogram reacquisition)|
-|  - VisibilityService · ColorService · ThreatService · MediaPipeService |
-|  - EnhancementService (Disabled-by-default stub for Real-ESRGAN/GFPGAN)|
-|  - StorageService & ReportService (UUID filenames, atomic os.replace)  |
-+------------------------------------+-----------------------------------+
-                                     |
-+------------------------------------v-----------------------------------+
-|                  Local Filesystem (backend/storage/)                   |
-|  uploads/ (immutable) · metadata/ · outputs/ · reports/ · alerts/ · temp/|
-+------------------------------------------------------------------------+
-```
+| Layer | Verified Stack |
+|---|---|
+| **Backend Runtime** | Python `3.11.9`, FastAPI `0.168.1`, Uvicorn `0.58.0`, Pydantic `2.14.4`, `pydantic-settings 2.16.4` |
+| **Inference & CV** | PyTorch `2.16.0+cpu`, TorchVision `0.29.2+cpu`, Ultralytics `8.4.244`, OpenCV `5.1.0.95`, NumPy `2.4.6`, Pillow `13.0.0` |
+| **Tracking & Landmarks** | `lap 0.5.14` (ByteTrack), MediaPipe `1.4.0` Tasks API (`FaceDetector`, `HandLandmarker`), optional `clip 1.0` (YOLOE-26s text prompts) |
+| **Frontend** | React `18.3.1`, Vite `6.0.6`, Axios `1.7.9`, Lucide React `0.468.0`, Recharts `2.15.0` |
+| **Testing** | Pytest `8.4.2`, HTTPX `0.29.0` (20 test modules under `backend/tests/`) |
 
-### Core Safeguards (8 GB RAM / Ryzen 3 CPU)
-1. **Lazy Single-Model Residency (`ModelManager`)**: Models are never loaded at server startup (`loaded_models: []`). At most one active model stays in RAM (`MAX_ACTIVE_MODELS=1`); loading another evicts the LRU model (calling `.close()` on MediaPipe tasks or clearing `predictor` on YOLO models) and triggers `gc.collect()`.
-2. **Single-Worker Streaming Video Pipeline (`JobService`)**: Video jobs run in `ThreadPoolExecutor(max_workers=1)` strictly frame-by-frame (`cv2.VideoCapture` -> inference -> `cv2.VideoWriter`) with `finally:` cleanup and bounded trajectory storage, never buffering full videos in RAM.
-3. **Immutable Originals**: Uploaded media in `backend/storage/uploads/` is validated by extension and magic bytes, named with UUID prefixes (`{media_id}_{sanitized_stem}{ext}`), and never modified or overwritten. Outputs write to `outputs/`, reports to `reports/`, metadata to `metadata/`, and threat alerts to `alerts/`.
-4. **CPU Thread Pinning**: PyTorch threads are pinned (`CPU_THREADS=4`) on lazy load to prevent CPU thrashing on Windows 11.
+### CPU & 8 GB RAM Architectural Guardrails
+- **Single Active Model Policy (`MAX_ACTIVE_MODELS=1`)**: `ModelManager` loads models lazily on demand (nothing loaded at FastAPI startup) and evicts the previous model + calls `gc.collect()` whenever switching models, keeping memory footprint bounded inside 8 GB RAM.
+- **Single-Worker Background Queue**: Long-running video and tracking jobs run on `ThreadPoolExecutor(max_workers=1)` with cooperative `pause`, `resume`, and `cancel` controls.
+- **Streaming Video I/O**: Videos are read and written strictly frame-by-frame (`cv2.VideoCapture` / `cv2.VideoWriter`); full video frame arrays are never buffered into RAM.
+- **Immutable Originals**: Uploaded files under `backend/storage/uploads/` are never modified in place; annotated outputs, reports, and alerts are written separately.
+- **Browser-Safe Video Output**: Attempts H.264/AVC (`avc1` `.mp4`, using Windows MSMF fallback when FFmpeg OpenH264 prints a benign init warning) with automatic fallback to WebM (`VP80`) and MPEG-4 (`mp4v`).
 
 ---
 
-## 2. Project Structure
+## 2. Features by Module
+
+### Overview (`OverviewPage`)
+- Live backend health diagnostics (`GET /api/v1/health`): device (`cpu`), CPU threads, `MAX_ACTIVE_MODELS`, currently loaded models, and storage stats.
+- Quick navigation across active analysis workspaces.
+
+### Media Library (`MediaLibraryPage`)
+- Drag-and-drop / file upload for images (`.jpg`, `.jpeg`, `.png`) and videos (`.mp4`, `.avi`, `.mov`, `.mkv`) with magic-byte validation and sanitized filenames.
+- Automatic orphan pruning if files are manually removed from `backend/storage/uploads/`.
+- Per-item preview metadata and safe deletion (`DELETE /api/v1/media/{media_id}`).
+
+### Image Lab (`ImageLabPage`)
+- **Analyze Image (All-in-One)**: Single-click sequential pipeline (`POST /api/v1/image/analyze-all`) combining:
+  - **Primary Foreground Detection** (`YOLO26n`) + optional **Open-Vocabulary Prompt-Free Scan** (`YOLOE-26s Prompt-Free`, 4,585 classes)
+  - **Blurred / Distant Low-Confidence Background Scan** (dashed `?` bounding boxes at low confidence thresholds, e.g., 8%–24%)
+  - **People Check** via MediaPipe `FaceDetector` + `HandLandmarker` and optional **YOLOE-26s `["hand"]` fallback** for blurred/distant hands
+  - **Scene Quality** (visibility blur/brightness/contrast/resolution checks) and **Dominant Colours** summary
+  - Crisp **Original vs. Annotated Output** comparison with anti-overlap pill placement and deterministic synced FNV-1a class colours
+- **Extra Diagnostics** (collapsible): Standalone **Object Detection** (`YOLO26n · Fast COCO`, `YOLOE-26s · Custom Prompts`, `YOLOE-26s Prompt-Free · 4,585 classes`, `Hybrid · YOLO26n + YOLOE Prompt-Free`), **Hand Landmarks** (21-point skeleton + per-finger open/folded state + optional YOLOE hand box fallback), **Visibility**, and **Colour & Filter**.
+
+### Video & Tracking (`VideoTrackingPage`)
+- **Unified `Analyze Video` Workspace**:
+  - Toggleable **Track IDs & trails (`ByteTrack`)** (`POST /api/v1/video/analyze` vs `POST /api/v1/video/track`) with **Quick Presets** (`Normal Items`, `Weapon Priority`, `Colour Filter`, `Fingers (Open/Folded)`).
+  - Supports `YOLO26n` (fast default) and `YOLOE-26s · Custom Prompts`, low-confidence dashed `?` detections (excluded from ByteTrack ID assignment), `Frame Stride`, `Track Buffer`, and **Video-wide synced class colours**.
+  - **Danger Watchlist & Priority**: Optional `POTENTIAL DANGER` red highlights (`When weapon shows, mark ONLY weapons first`), class-agnostic deduplication + hysteresis/banner hold (`Smooth danger alerts (reduce flicker & overlap)`). All watchlist alerts explicitly require human verification.
+  - **Object Colour Detection & Filtering**: Optional per-object dominant colour labels (`[white]`, `[black]`, `[red]`, etc.) across 11 standard HSV buckets, expanded shades, and custom hex colour matching.
+  - **MediaPipe Video Overlays**: Sequential multi-pass Face detection (`min_conf=0.35`) and Hand Landmarks (`min_conf=0.25`, `max_hands=4`) plus optional **1–5 finger selection**, fingertip trails, **`Only track when open (skip folded)`** filter, and **`Show OPEN / FOLDED labels`**.
+  - Interactive **Pause / Resume / Cancel** job controls and **What's in this video** + **People Check** summary cards.
+- **Secondary `Focus 1 Object (ROI · Beta)` View**:
+  - Interactive click-and-drag ROI picker (`InteractiveRoiPicker`) or existing ByteTrack `track_id` lock (`Lock Target` action in completed tracking reports) via `POST /api/v1/tracking/target`.
+  - Dedicated `searching` / `active` / `lost` / `reacquired` state machine with HSV histogram appearance reacquisition.
+
+### Alerts & Reports (`AlertsReportsPage`)
+- **Threat Review Queue**: Scans image (`image_detection`), video (`video_detection`), and ByteTrack (`video_tracking`) reports against watchlists (`POST /api/v1/threats/scan/{report_id}`), supporting `yolo26n` and `yoloe26s` outputs.
+- **Human Verification Decision & Visual Evidence**: Reviewers inspect the exact frame snapshot with bounding box (`Frame + Box`), zoomed ROI crop (`Zoom Crop`), and inline annotated video seeked to the alert timestamp (`Video Clip`), before recording `confirmed`, `dismissed`, or `escalated` status with reviewer notes.
+- **Reports Browser**: Inspect full JSON payloads and delete individual reports (`DELETE /api/v1/reports/{report_id}`) or clear all reports (`DELETE /api/v1/reports`) without touching original uploads.
+- **Enhancement Status**: Live status card confirming Super-Resolution (`Real-ESRGAN`) and Face Restoration (`GFPGAN`) remain disabled by default.
+
+---
+
+## 3. Models & Algorithms
+
+| Component | Category | Weight / Config | Role |
+|---|---|---|---|
+| **YOLO26n** | Active ML Model | `backend/models/yolo26n.pt` | Default fast COCO (80-class) object detector for Image Lab, Video Detection, ByteTrack, and Target Tracking |
+| **YOLOE-26s Prompt-Free** | Active ML Model | `backend/models/yoloe-26s-seg-pf.pt` | Built-in 4,585-class open-vocabulary detector for Image Lab (`Analyze All` & standalone) — never calls `set_classes()` |
+| **YOLOE-26s Text-Prompted** | Active ML Model | `backend/models/yoloe-26s-seg.pt` + `backend/mobileclip2_b.ts` | Optional custom-prompt detector/tracker (`CLIP`) and blurred `["hand"]` fallback |
+| **MediaPipe FaceDetector** | Active ML Model | `backend/models/blaze_face_short_range.tflite` | Short-range face bounding-box detection (bounding boxes only — **no face recognition**) |
+| **MediaPipe HandLandmarker** | Active ML Model | `backend/models/hand_landmarker.task` | 21-point hand landmarks, handedness, per-finger state/open-fold geometry, and fingertip trails |
+| **ByteTrack** | Non-ML Algorithm | `lap` + `backend/app/config/bytetrack.yaml` | Multi-object association, persistent track IDs, and bounded motion trajectories |
+| **Target Reacquisition** | Non-ML Algorithm | OpenCV HSV Histograms + IoU/Motion | Single-target `active` / `lost` / `reacquired` state tracking in `target_tracking_service.py` |
+| **Visibility & Colour** | Non-ML Algorithm | OpenCV Laplacian, Brightness, HSV & Hex | Blur/exposure/obstruction scoring, dominant colour extraction, and colour filtering |
+| **Watchlist & Evidence** | Non-ML Logic | Rule-based Label Matching + OpenCV Crop | Threat flagging for human review and read-only evidence snapshot/crop rendering |
+| **SAM 2 / Real-ESRGAN / GFPGAN** | Disabled Integrations | `.env`: `ENABLE_*=false` | Reserved enhancement/segmentation hooks; `/api/v1/enhancement/enhance` returns `501 Not Implemented` |
+
+---
+
+## 4. Project Structure
 
 ```text
 VisionTrack-AI/
-├── .gitignore                        # Excludes .venv, .env, model weights, mobileclip2_b.ts, storage artifacts
-├── README.md                         # Setup runbook, API map, benchmarks, limitations, test status
+├── .gitignore
+├── README.md
+├── docs/
+│   ├── api-design.md
+│   ├── architecture.md
+│   └── development-roadmap.md
 ├── backend/
-│   ├── .env.example                  # Backend configuration template (keep .env separate from .venv)
-│   ├── requirements.txt              # Pinned CPU runtime + special MediaPipe & CLIP install comments
-│   ├── models/                       # Local weights: yolo26n.pt, yoloe-26s-seg.pt, .tflite, .task
-│   ├── storage/                      # Local uploads/, metadata/, outputs/, reports/, alerts/, temp/
+│   ├── .env.example
+│   ├── mobileclip2_b.ts                # Text encoder loaded by Ultralytics YOLOE from backend/ CWD
+│   ├── requirements.txt
 │   ├── app/
-│   │   ├── main.py                   # FastAPI factory, lifespan cleanup, CORS, /api/v1 routers
-│   │   ├── api/routes/               # 14 domain routers under /api/v1
-│   │   ├── core/                     # config.py, logging.py, exceptions.py, model_manager.py
-│   │   ├── schemas/                  # Pydantic v2 request/response contracts
-│   │   ├── services/                 # Inference, tracking, visibility, colour, MediaPipe, alerts, jobs
-│   │   └── utils/                    # Magic-byte validation & image helpers
-│   └── tests/                        # 9 pytest test modules (uses tmp_path; never pollutes storage/)
+│   │   ├── main.py                     # FastAPI app factory, CORS, lifespan, /api/v1 router registration
+│   │   ├── api/routes/                 # 14 route modules (health, media, files, image, video, tracking, ...)
+│   │   ├── config/
+│   │   │   └── bytetrack.yaml          # Local ByteTrack configuration template
+│   │   ├── core/                       # config.py, exceptions.py, logging.py, model_manager.py
+│   │   ├── schemas/                    # Pydantic v2 request/response models (9 modules)
+│   │   ├── services/                   # Inference, MediaPipe, ByteTrack, Target Tracking, Threat, Storage (13 modules)
+│   │   └── utils/                      # file_validation.py, image_ops.py
+│   ├── models/                         # Local weights (.pt, .tflite, .task) — gitignored
+│   ├── storage/                        # uploads/, outputs/, reports/, alerts/, metadata/, temp/ — gitignored
+│   └── tests/                          # 20 pytest modules (test_*.py)
 └── frontend/
-    ├── .env.example                  # VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1
-    ├── index.html                    # Vite HTML entry
-    ├── package.json                  # React 18, Vite 6, Axios, Recharts, Lucide React
-    ├── vite.config.js                # Vite config (port 5173)
+    ├── .env.example
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js                  # Dev server on port 5173
     └── src/
-        ├── api/client.js             # Axios API client & relative media URL resolver
-        ├── components/               # Layout, DetectorSelector, RoiInputs
-        ├── pages/                    # Overview, MediaLibrary, ImageLab, VideoTracking, AlertsReports, Placeholder
-        ├── styles/app.css            # Dark-slate surveillance styling
-        └── utils/formatters.js       # Size, duration, timestamp formatters
+        ├── App.jsx
+        ├── main.jsx
+        ├── api/client.js
+        ├── components/                 # DetectorSelector, InteractiveRoiPicker, Layout, RoiInputs
+        ├── pages/                      # Overview, MediaLibrary, ImageLab, VideoTracking, AlertsReports, Placeholder
+        ├── styles/
+        └── utils/
 ```
 
 ---
 
-## 3. Windows 11 Setup & Run Instructions
+## 5. API Endpoints Summary
 
-> **Windows Application Control Note**
-> On Windows 11 environments with Application Control / Smart App Control policies that block `.exe` shims inside `.venv\Scripts\`, invoke tools via `python -m <module>` (for example `python -m pip`, `python -m pytest`, and `python -m uvicorn`) rather than bare `pip.exe`, `pytest.exe`, or `uvicorn.exe`.
+All backend routes are served under `/api/v1` (interactive docs at `http://127.0.0.1:8000/docs`).
 
-### 3.1 Backend Setup (`backend/.venv`)
+| Domain | Endpoints |
+|---|---|
+| **Health** | `GET /api/v1/health` |
+| **Media & Static Files** | `POST /api/v1/media/upload`, `GET /api/v1/media`, `GET /api/v1/media/{media_id}`, `GET /api/v1/media/{media_id}/frame`, `DELETE /api/v1/media/{media_id}`, `GET /api/v1/files/{bucket}/{filename}` |
+| **Image Analysis** | `POST /api/v1/image/analyze`, `POST /api/v1/image/analyze-all` |
+| **Video & Tracking** | `POST /api/v1/video/analyze`, `POST /api/v1/video/track`, `POST /api/v1/tracking/target` |
+| **Background Jobs** | `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`, `POST /api/v1/jobs/{job_id}/pause`, `POST /api/v1/jobs/{job_id}/resume`, `POST /api/v1/jobs/{job_id}/cancel` |
+| **Reports** | `GET /api/v1/reports`, `GET /api/v1/reports/{report_id}`, `DELETE /api/v1/reports/{report_id}`, `DELETE /api/v1/reports` |
+| **Visibility & Colour** | `POST /api/v1/visibility/analyze`, `POST /api/v1/color/analyze`, `POST /api/v1/color/filter` |
+| **MediaPipe Standalone** | `POST /api/v1/face/analyze`, `POST /api/v1/hands/analyze` |
+| **Threat Alerts & Evidence** | `GET /api/v1/threats/config`, `POST /api/v1/threats/scan/{report_id}`, `GET /api/v1/threats/alerts`, `GET /api/v1/threats/alerts/{alert_id}`, `PATCH /api/v1/threats/alerts/{alert_id}/review`, `GET /api/v1/threats/alerts/{alert_id}/evidence`, `GET /api/v1/threats/alerts/{alert_id}/frame` |
+| **Enhancement (Stub)** | `GET /api/v1/enhancement/status`, `POST /api/v1/enhancement/enhance` (`501`) |
 
-1. Open PowerShell in `backend/`:
-   ```powershell
-   cd backend
-   ```
-2. Create and activate the Python 3.11 virtual environment:
-   ```powershell
-   python -m venv .venv
-   Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-   .\.venv\Scripts\Activate.ps1
-   ```
-3. Copy the environment configuration template:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-4. Upgrade `pip` and install pinned core dependencies (CPU PyTorch + Ultralytics + FastAPI + ByteTrack `lap`):
-   ```powershell
-   python -m pip install --upgrade pip
-   python -m pip install -r requirements.txt
-   ```
-   *(If Windows ever attempts to compile `lap==0.5.14` from source, install its prebuilt wheel first: `python -m pip install --only-binary=:all: lap==0.5.14`.)*
-5. **Install MediaPipe (`--no-deps` required)**:
-   MediaPipe pulls `opencv-contrib-python` by default, which collides with `opencv-python==5.1.0.95`. Its required runtime dependencies (`absl-py`, `flatbuffers`, `matplotlib`, `numpy`, `pillow`, `sounddevice`) are already pinned in `requirements.txt`:
-   ```powershell
-   python -m pip install --no-deps mediapipe==1.4.0
-   ```
-6. **Optional — Install Open-Vocabulary `YOLOE-26s` Support (`git` required on PATH)**:
-   Required only if you want to run open-vocabulary text prompts with `yoloe-26s-seg.pt`:
-   ```powershell
-   python -m pip install ftfy==6.3.1 regex==2026.12.10 wcwidth==0.9.6 "git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40"
-   ```
+---
 
-### 3.2 Model Weights (`backend/models/` & `backend/mobileclip2_b.ts`)
+## 6. Windows 11 Local Setup & Run Commands
 
-Weights are not committed to Git. Place them inside `backend/models/`:
-- **`yolo26n.pt`** (required default detector) -> `backend/models/yolo26n.pt`
-- **`yoloe-26s-seg.pt`** (optional open-vocabulary detector) -> `backend/models/yoloe-26s-seg.pt` (requires `mobileclip2_b.ts` in `backend/`)
-- **MediaPipe FaceDetector & HandLandmarker** (official Google MediaPipe model bundles):
-  ```powershell
-  # From backend/
-  Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite" -OutFile "models\blaze_face_short_range.tflite"
-  Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" -OutFile "models\hand_landmarker.task"
-  ```
+> **Windows Application Control Note**: On systems where `.exe` script shims inside `backend\.venv\Scripts\` are blocked, invoke Python modules directly via `.\.venv\Scripts\python.exe -m ...` (or `python -m ...` when activated).
 
-### 3.3 Run Backend & Frontend
-
-Always launch `uvicorn` from inside **`backend/`** so relative paths (`./storage`, `./models`, and `mobileclip2_b.ts`) resolve cleanly:
-
+### Backend Setup (`backend/`)
 ```powershell
-# Terminal 1 — Backend (inside backend/ with .venv active)
 cd backend
+py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# 1. Core CPU dependencies
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 2. MediaPipe Tasks API (REQUIRED --no-deps to prevent opencv-contrib-python conflict)
+.\.venv\Scripts\python.exe -m pip install --no-deps mediapipe==1.4.0
+
+# 3. Optional open-vocabulary text-prompt support (YOLOE-26s)
+.\.venv\Scripts\python.exe -m pip install ftfy==6.3.1 regex==2026.12.10 wcwidth==0.9.6 "git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40"
+
+# 4. Copy environment template
+Copy-Item .env.example .env
 ```
 
+Key environment variables (`backend/.env.example`):
+- Server & CORS: `API_HOST=127.0.0.1`, `API_PORT=8000`, `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173`
+- Storage & Limits: `STORAGE_ROOT=./storage`, `MODELS_DIR=./models`, `MAX_IMAGE_SIZE_MB=20`, `MAX_VIDEO_SIZE_MB=250`
+- CPU Guardrails: `INFERENCE_DEVICE=cpu`, `CPU_THREADS=4`, `IDLE_MODEL_UNLOAD_SECONDS=300`, `MAX_ACTIVE_MODELS=1`
+- YOLO & Video Defaults: `YOLO_MODEL_NAME=yolo26n.pt`, `YOLO_IMAGE_SIZE=640`, `YOLO_CONFIDENCE_THRESHOLD=0.25`, `VIDEO_PROCESS_MAX_WIDTH=960`, `VIDEO_FRAME_STRIDE=1`
+- MediaPipe Standalone Settings: `MEDIAPIPE_HAND_MODEL=hand_landmarker.task`, `MEDIAPIPE_FACE_MODEL=blaze_face_short_range.tflite`, `HAND_MAX_NUM_HANDS=2`, `FACE_MIN_DETECTION_CONFIDENCE=0.5` *(Note: Video Detection/Tracking request schemas default to `face_conf_threshold=0.35`, `hand_conf_threshold=0.25`, `max_hands=4` per job)*
+- Disabled Heavy Models: `ENABLE_SAM2=false`, `ENABLE_REALESRGAN=false`, `ENABLE_GFPGAN=false`
+
+Run the backend from `backend/` (important so `mobileclip2_b.ts` resolves cleanly):
 ```powershell
-# Terminal 2 — Frontend (inside frontend/)
+cd backend
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+### Frontend Setup (`frontend/`)
+```powershell
 cd frontend
 Copy-Item .env.example .env
 npm install
 npm run dev
 ```
+Frontend environment (`frontend/.env.example`):
+- `VITE_API_BASE_URL=http://127.0.0.1:8000/api/v1`
 
-- **Dashboard URL**: `http://localhost:5173` (or `http://127.0.0.1:5173`)
-- **Backend Swagger Docs**: `http://127.0.0.1:8000/docs`
-
----
-
-## 4. Implemented API Endpoints (`/api/v1`)
-
-| Domain | Method & Path | Purpose |
-| :--- | :--- | :--- |
-| **System** | `GET /api/v1/health` | Runtime health, `device`, `cpu_threads`, `max_active_models`, `loaded_models`, feature flags |
-| **Media** | `POST /api/v1/media/upload` | Validate extension & magic bytes; store immutable upload + metadata JSON (`201`) |
-| **Media** | `GET /api/v1/media` | Paginated media list (`limit`, `offset`, optional `media_type`) |
-| **Media** | `GET /api/v1/media/{media_id}` | Single `MediaRecord` with extracted dimensions/video metadata and output references |
-| **Files** | `GET /api/v1/files/{bucket}/{filename}` | Safe streaming from `uploads`, `outputs`, `reports` (supports `?download=true`) |
-| **Image** | `POST /api/v1/image/analyze` | `YOLO26n` (or optional `YOLOE-26s` with `custom_classes`), `use_nms`, annotated image + JSON report |
-| **Video** | `POST /api/v1/video/analyze` | Queue background frame-by-frame video object detection job (`202`) |
-| **Tracking** | `POST /api/v1/video/track` | Queue background ByteTrack multi-object tracking job (`202`) |
-| **Target Tracking** | `POST /api/v1/tracking/target` | Queue selected-target tracking by `track_id` or `roi_bbox` with HSV reacquisition (`202`) |
-| **Jobs** | `GET /api/v1/jobs` | Paginated background job history (`limit`, `offset`) |
-| **Jobs** | `GET /api/v1/jobs/{job_id}` | Live progress (`processed_frames`, `progress_pct`, `fps_effective`, `target_status`, encoder info) |
-| **Jobs** | `POST /api/v1/jobs/{job_id}/pause` | Pause a queued/running video job |
-| **Jobs** | `POST /api/v1/jobs/{job_id}/resume` | Resume a paused video job |
-| **Jobs** | `POST /api/v1/jobs/{job_id}/cancel` | Cooperatively cancel job and discard partial output video |
-| **Reports** | `GET /api/v1/reports` | Paginated analysis report summaries (`limit`, `offset`, optional `report_type`) |
-| **Reports** | `GET /api/v1/reports/{report_id}` | Full persisted JSON report |
-| **Visibility** | `POST /api/v1/visibility/analyze` | Blur (Laplacian variance), resolution, brightness/contrast, and obstruction heuristic assessment |
-| **Colour** | `POST /api/v1/color/analyze` | Approximate HSV dominant colour shares for full image or ROI crop |
-| **Colour** | `POST /api/v1/color/filter` | Filter detections from an `image_detection` report by target HSV colour |
-| **Threats** | `GET /api/v1/threats/config` | Default COCO watchlist (`knife`, `scissors`, `baseball bat`) and safety caveat |
-| **Threats** | `POST /api/v1/threats/scan/{report_id}` | Scan detection/tracking report into `pending` human-review alert queue |
-| **Threats** | `GET /api/v1/threats/alerts` | List threat alerts with optional `status` filter (`pending`, `confirmed`, `dismissed`) |
-| **Threats** | `GET /api/v1/threats/alerts/{alert_id}` | Fetch individual threat alert record |
-| **Threats** | `PATCH /api/v1/threats/alerts/{alert_id}/review` | Submit human review (`confirmed` / `dismissed`, `reviewer_name`, `review_note`) |
-| **Enhancement** | `GET /api/v1/enhancement/status` | Report `sam2_enabled`, `realesrgan_enabled`, `gfpgan_enabled`, `available_locally` |
-| **Enhancement** | `POST /api/v1/enhancement/enhance` | Enhancement boundary endpoint (`501 Not Implemented` while disabled by default) |
-| **MediaPipe** | `POST /api/v1/face/analyze` | MediaPipe `FaceDetector` bounding boxes + optional `gaussian` / `pixelate` privacy blur |
-| **MediaPipe** | `POST /api/v1/hands/analyze` | MediaPipe `HandLandmarker` 21 landmarks, handedness, and per-finger `extended`/`curled`/`uncertain` states |
+Open `http://localhost:5173` in your browser once both servers are running.
 
 ---
 
-## 5. Measured CPU Benchmarks
+## 7. Tests & Verification
 
-Measured locally on **Windows 11, AMD Ryzen 3 CPU, 8 GB RAM, CPU-only** (`torch==2.16.0+cpu`, `opencv-python==5.1.0.95`, `avc1` hardware/OS encoding via `MSMF`):
+### Run Backend Pytest Suite
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pytest -v
+```
 
-| Workflow | Input Clip | Configuration | Total Elapsed | Effective Throughput | Encoder / Outcome |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Video Detection** | `68878-529867110_medium.mp4` (`13.44s`, `336/336` frames) | `YOLO26n`, `imgsz=640`, `conf=0.6`, NMS-free head (`use_nms=false`) | `26.332s` | `12.76 FPS` | `avc1` via `MSMF` (inline HTML5 MP4) |
-| **ByteTrack Tracking** | `1136-143407453_medium.mp4` (`8.175s`, `245/245` frames) | `YOLO26n` + `bytetrack.yaml`, `imgsz=640` | `21.663s` | `11.31 FPS` | `avc1` via `MSMF`, `13` unique tracks *(track fragmentation observed during heavy tire smoke and motion blur)* |
+### Run Frontend Production Build
+```powershell
+cd frontend
+npm run build
+```
+
+### Environment Dependency Check
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pip check
+```
+*(Expected notice: `mediapipe 1.4.0 requires opencv-contrib-python, which is not installed.` — intentional because `opencv-python==5.1.0.95` is used instead.)*
+
+### Test Modules Present (`backend/tests/`, 20 files)
+- `test_health.py` — health diagnostics & settings/model manager baseline
+- `test_media.py` — upload validation, magic bytes, media metadata, orphan filtering, delete
+- `test_detection.py` — `YOLO26n` image detection & low-confidence/hybrid controls
+- `test_analyze_all.py` — unified `POST /api/v1/image/analyze-all` sequential pipeline
+- `test_yoloe.py` — `YOLOE-26s` text-prompted and prompt-free (`yoloe-26s-seg-pf.pt`) integration
+- `test_mediapipe.py` — standalone MediaPipe FaceDetector, HandLandmarker, and YOLOE hand fallback
+- `test_video.py` — frame-by-frame video detection, codec selection, and cancellation
+- `test_tracking.py` — ByteTrack tracking, persistent IDs, trajectories, and tracker reset isolation
+- `test_target_tracking.py` — selected-target tracking state machine (`active`/`lost`/`reacquired`)
+- `test_video_layers.py` — two-tier low-conf video rendering, synced colours, and summary cards
+- `test_video_mediapipe.py` — sequential MediaPipe face & hand multi-pass overlays in video
+- `test_video_hardening.py` — video parameter validation, `Track Buffer`, and ROI hardening
+- `test_video_finger_tracking.py` — single- and multi-finger selection, trails, and `only_open_fingers`
+- `test_object_color.py` — per-object dominant colour detection, HSV buckets, and colour filtering
+- `test_danger_watchlist.py` — watchlist highlighting (`POTENTIAL DANGER`) and threat scan coverage
+- `test_danger_smoothing.py` — class-agnostic deduplication, alert hysteresis, and banner hold
+- `test_final_video_modes.py` — weapon-priority mode, expanded/custom hex colours, and open/folded labels
+- `test_stage7_services.py` — visibility scoring, colour filter, watchlist alerts, enhancement `501` stub
+- `test_alert_evidence.py` — threat alert visual evidence metadata, frame snapshot, and zoom crop endpoints
+- `test_reports.py` — report listing, inspection, single delete, and clear all
 
 ---
 
-## 6. Capabilities & Honest Limitations
+## 8. Hardware Baseline, Limitations & Production Roadmap
 
-### Module Status Matrix
+### Hardware Baseline
+- Verified for local Windows 11 development on an **AMD Ryzen 3 CPU**, **8 GB RAM**, integrated AMD graphics, **CPU-only inference (`+cpu` PyTorch)**.
+- `ModelManager` (`MAX_ACTIVE_MODELS=1`) prevents concurrent model residency in memory; video jobs serialize onto 1 background worker thread.
 
-| Module | Status | Notes |
-| :--- | :--- | :--- |
-| **Image & Video Object Detection (`YOLO26n`)** | **Active (CPU)** | Default 80-class COCO detector with NMS-free head (`use_nms=false` default) or optional NMS |
-| **Open-Vocabulary Detection & Tracking (`YOLOE-26s`)** | **Active (Optional CPU)** | Custom text prompts via `yoloe-26s-seg.pt` + MobileCLIP (`mobileclip2_b.ts`); slower than `YOLO26n` |
-| **Multi-Object Tracking (`ByteTrack`)** | **Active (CPU)** | Persistent frame-level track IDs, polylines, and one-click **Lock Target** handoff in the UI |
-| **Selected-Target Tracking** | **Active (CPU)** | Lock by `track_id` or ROI box, live `searching`/`active`/`lost`/`reacquired` states, pause/resume/cancel |
-| **Visibility & Colour Analysis** | **Active (CPU)** | Per-region blur/contrast/resolution/obstruction metrics and HSV colour filtering |
-| **MediaPipe Face Privacy & Hand Landmarks** | **Active (CPU)** | `FaceDetector` Gaussian/pixelation blur and 21-point `HandLandmarker` finger states |
-| **Threat Alert Review Queue** | **Active (CPU)** | Watchlist scan over real reports with mandatory operator review (`confirmed` / `dismissed`) |
-| **Live Monitoring (Webcam / RTSP)** | **Deferred** | UI clearly marked Deferred; not active in the CPU recorded-media build |
-| **SAM 2 Target Segmentation** | **Disabled (`ENABLE_SAM2=false`)** | Reserved interface for mask-level tracking in a later phase |
-| **Real-ESRGAN / GFPGAN Enhancement** | **Disabled (`501 Not Implemented`)** | Isolated behind config flags; refuses silent loading on 8 GB CPU |
+### Operational Limitations
+- **Zero-Shot Open-Vocabulary Accuracy**: Prompted (`yoloe-26s-seg.pt`) and Prompt-Free (`yoloe-26s-seg-pf.pt`) zero-shot detections can struggle on severely blurred, tiny, crowded, or occluded targets and can occasionally emit noisy low-confidence labels; use **Human Verification** and confidence/area filters accordingly.
+- **No Identity Recognition**: `FaceDetector` locates faces only (with optional privacy blur); **no face recognition or biometric identification** is performed.
+- **Human-in-the-Loop Alerting**: All `POTENTIAL DANGER` overlays and Threat Review alerts are advisory heuristics requiring explicit human verification.
 
-### Known Scientific & Engineering Limitations
-1. **Closed-Set 80-Class COCO Constraint (`YOLO26n`)**: Standard COCO weights do not cover specialized defence/industrial objects or small accessories (for example, `yolo26n` commonly maps wristwatches to `clock` and coins to `cup`/`donut`). Optional **YOLOE-26s** enables custom text prompts, at higher CPU latency and sensitivity to prompt phrasing.
-2. **ByteTrack Motion/IoU Association**: ByteTrack relies on Kalman-filter motion + bounding-box IoU; it does not provide cross-camera ReID, and `frame_stride > 1` reduces the effective `track_buffer` duration. Selected-target reacquisition combines ByteTrack with HSV Hue-Saturation histogram correlation and does not guarantee identity through severe occlusion or sharp lighting shifts.
-3. **Approximate HSV Colour & Obstruction Heuristics**: Lighting, shadows, reflections, and compression materially shift HSV hue/value bins. Visibility `obstruction_suspected` flags low-variance/low-edge patches heuristically rather than performing semantic occlusion segmentation.
-4. **MediaPipe Privacy & Handedness Caveats**: `FaceDetector` performs localization for privacy blurring only—never face recognition or identity matching. `HandLandmarker` handedness reflects the subject's anatomical hand and flips on mirrored/selfie views.
-5. **Threat Alerts Require Human Verification**: Default watchlist scanning inspects pretrained COCO categories (`knife`, `scissors`, `baseball bat`). Flagged alerts are **potential alerts only** (`pending`) and require human confirmation; custom dangerous-object categories require a dedicated labelled dataset and fine-tuned model.
+### Production Roadmap
+- Optional NVIDIA CUDA GPU acceleration (`INFERENCE_DEVICE=cuda` / TensorRT / ONNX Runtime) for higher FPS multi-stream throughput.
+- External database / distributed task queue if scaling beyond single-node local operator evaluation.
+- Optional activation of `SAM 2` segmentation, `Real-ESRGAN` super-resolution, and `GFPGAN` face restoration on GPU-backed hosts.
 
 ---
 
-## 7. Verification & Test Status
+## 9. Repository Hygiene
 
-- **Backend Automated Tests (`backend/` — 9 test modules):**
-  ```powershell
-  cd backend
-  .\.venv\Scripts\python.exe -m pytest -v
-  ```
-  Result: `47 passed, 2 warnings in 25.53s` (all 9 test modules passed; 2 `FutureWarning` notices from Ultralytics `torch.jit.load` in `test_yoloe.py`).
-
-- **Frontend Production Build (`frontend/`):**
-  ```powershell
-  cd frontend
-  npm run build
-  ```
-  Result: `✓ 2063 modules transformed.`, `✓ built in 8.13s` (Vite `v6.4.6` production bundle).
+As configured in `.gitignore`, the following remain untracked in Git:
+- Python virtual environments (`.venv/`, `backend/.venv/`), caches (`__pycache__/`, `.pytest_cache/`), and Node artifacts (`frontend/node_modules/`, `frontend/dist/`)
+- Environment files (`.env`, `backend/.env`, `frontend/.env`)
+- Model weights (`backend/models/*.pt`, `*.tflite`, `*.task`, and `backend/mobileclip2_b.ts`)
+- Runtime storage contents under `backend/storage/` (`uploads/`, `outputs/`, `reports/`, `alerts/`, `metadata/`, `temp/` — preserving `.gitkeep`)
