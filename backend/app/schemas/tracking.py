@@ -8,9 +8,21 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.detection import (
     BoundingBox,
+    DetectionItem,
     DetectorModel,
+    SupportedColor,
     normalize_custom_classes,
     validate_detector_selection,
+)
+from app.schemas.mediapipe_tasks import FingerName
+from app.schemas.video import (
+    DEFAULT_DANGER_WATCHLIST,
+    SelectedHand,
+    merge_and_order_fingers,
+    normalize_color_filter,
+    normalize_custom_color_labels,
+    normalize_custom_hex_colors,
+    normalize_danger_watchlist,
 )
 
 
@@ -71,6 +83,166 @@ class VideoTrackingRequest(BaseModel):
     )
     detector_model: DetectorModel = Field(default="yolo26n")
     custom_classes: list[str] | None = Field(default=None)
+    include_low_conf: bool = Field(
+        default=True,
+        description="Collect and render dashed `?` low-conf candidates without feeding them to ByteTrack.",
+    )
+    low_conf_threshold: float = Field(
+        default=0.08,
+        ge=0.05,
+        lt=1.0,
+        description="Minimum confidence floor for dashed low-confidence background detections.",
+    )
+    low_conf_cap_per_frame: int = Field(
+        default=25,
+        ge=1,
+        le=100,
+        description="Maximum number of low-confidence background boxes kept per sampled frame.",
+    )
+    include_faces: bool = Field(
+        default=False,
+        description="Whether to run a sequential MediaPipe FaceDetector pass on sampled frames.",
+    )
+    include_hands: bool = Field(
+        default=False,
+        description="Whether to run a sequential MediaPipe HandLandmarker pass on sampled frames.",
+    )
+    face_conf_threshold: float = Field(
+        default=0.35,
+        ge=0.1,
+        le=0.95,
+        description="Minimum confidence threshold for MediaPipe FaceDetector.",
+    )
+    hand_conf_threshold: float = Field(
+        default=0.25,
+        ge=0.1,
+        le=0.95,
+        description="Minimum detection/presence confidence for MediaPipe HandLandmarker.",
+    )
+    max_hands: int = Field(
+        default=4,
+        ge=1,
+        le=10,
+        description="Maximum number of hands MediaPipe HandLandmarker searches for per frame.",
+    )
+    track_buffer: int = Field(
+        default=45,
+        ge=5,
+        le=300,
+        description=(
+            "Analyzed frames ByteTrack keeps lost tracks alive. Higher tolerates brief occlusions "
+            "but increases ID-switch risk in crowds."
+        ),
+    )
+    selected_fingers: list[FingerName] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of 1–5 fingers to highlight and track (`thumb`..`pinky`). "
+            "Empty list = normal full-hand drawing. Auto-enables `include_hands=True` when omitted."
+        ),
+    )
+    selected_finger: FingerName | None = Field(
+        default=None,
+        description="Backwards-compatible single-finger alias merged into `selected_fingers`.",
+    )
+    selected_hand: SelectedHand = Field(
+        default="any",
+        description="Optional handedness filter ('any', 'left', or 'right'). Mirrored video can swap Left/Right labels.",
+    )
+    draw_finger_trail: bool = Field(
+        default=True,
+        description="Whether to draw independent sliding fingertip trails for selected fingers.",
+    )
+    only_open_fingers: bool = Field(
+        default=False,
+        description="When True, only track/highlight selected fingers that evaluate as open (skip folded).",
+    )
+    show_folded_labels: bool = Field(
+        default=False,
+        description="When True, label open fingers `<finger> · OPEN` and folded fingers `<finger> · FOLDED`.",
+    )
+    danger_highlight_enabled: bool = Field(
+        default=False,
+        description="When True, highlight matching primary detections in red as POTENTIAL DANGER for verification.",
+    )
+    danger_watchlist: list[str] = Field(
+        default_factory=list,
+        description="Lowercase class names to highlight; empty falls back to default COCO watchlist when enabled.",
+    )
+    danger_min_conf: float | None = Field(
+        default=None,
+        ge=0.05,
+        le=0.95,
+        description="Optional minimum confidence for danger watchlist highlighting (defaults to conf_threshold).",
+    )
+    danger_priority_only: bool = Field(
+        default=False,
+        description=(
+            "When True with danger_highlight_enabled, suppress non-weapon overlays on frames "
+            "containing a watchlist hit so red danger detections take visual priority."
+        ),
+    )
+    smooth_danger_alerts: bool = Field(
+        default=False,
+        description=(
+            "When True, apply class-agnostic box deduplication, tracked danger hysteresis, "
+            "and a short hold on the POTENTIAL DANGER banner."
+        ),
+    )
+    danger_banner_hold_steps: int = Field(
+        default=4,
+        ge=0,
+        le=15,
+        description="Analyzed steps to keep showing the POTENTIAL DANGER banner after the last hit.",
+    )
+    danger_keep_conf: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=0.95,
+        description="Lower hysteresis confidence threshold for active danger track IDs when smooth_danger_alerts is True.",
+    )
+    object_color_enabled: bool = Field(
+        default=False,
+        description="When True, estimate dominant HSV colour on primary tracked objects.",
+    )
+    color_filter: list[SupportedColor] = Field(
+        default_factory=list,
+        description="Optional list of colours to keep; non-empty auto-enables object_color_enabled.",
+    )
+    custom_hex_colors: list[str] = Field(
+        default_factory=list,
+        description="Optional list of up to 10 `#rrggbb` target colours; non-empty auto-enables object_color_enabled.",
+    )
+    custom_color_labels: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional map of lowercase `#rrggbb` hex colour to friendly label (max 24 chars).",
+    )
+    custom_color_min_share: float = Field(
+        default=0.15,
+        ge=0.05,
+        le=0.90,
+        description="Minimum inner-crop pixel fraction required to match a custom hex colour.",
+    )
+
+    @field_validator("custom_hex_colors", mode="before")
+    @classmethod
+    def _normalize_custom_hex(cls, value: Any) -> list[str]:
+        return normalize_custom_hex_colors(value)
+
+    @field_validator("custom_color_labels", mode="before")
+    @classmethod
+    def _normalize_custom_labels(cls, value: Any) -> dict[str, str]:
+        return normalize_custom_color_labels(value)
+
+    @field_validator("color_filter", mode="before")
+    @classmethod
+    def _normalize_color_filter(cls, value: Any) -> list[SupportedColor]:
+        return normalize_color_filter(value)
+
+    @field_validator("danger_watchlist", mode="before")
+    @classmethod
+    def _normalize_watchlist(cls, value: Any) -> list[str]:
+        return normalize_danger_watchlist(value)
 
     @field_validator("custom_classes", mode="before")
     @classmethod
@@ -80,6 +252,22 @@ class VideoTrackingRequest(BaseModel):
     @model_validator(mode="after")
     def _check_detector(self) -> VideoTrackingRequest:
         validate_detector_selection(self.detector_model, self.custom_classes)
+        effective_conf = self.conf_threshold if self.conf_threshold is not None else 0.25
+        if self.include_low_conf and self.low_conf_threshold >= effective_conf:
+            raise ValueError(
+                "low_conf_threshold must be strictly less than conf_threshold when include_low_conf is True."
+            )
+        self.selected_fingers = merge_and_order_fingers(
+            self.selected_fingers, self.selected_finger
+        )
+        if self.selected_fingers and not self.include_hands:
+            if "include_hands" in self.model_fields_set:
+                raise ValueError("include_hands must be True when selected fingers are specified.")
+            self.include_hands = True
+        if self.danger_highlight_enabled and not self.danger_watchlist:
+            self.danger_watchlist = list(DEFAULT_DANGER_WATCHLIST)
+        if (self.color_filter or self.custom_hex_colors) and not self.object_color_enabled:
+            self.object_color_enabled = True
         return self
 
 
@@ -93,6 +281,11 @@ class TrackedObjectItem(BaseModel):
     bbox: BoundingBox
     center_x: float
     center_y: float
+    color: SupportedColor | None = None
+    color_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    custom_color_hex: str | None = None
+    custom_color_label: str | None = None
+    custom_color_share: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class TrajectoryPoint(BaseModel):
@@ -126,4 +319,6 @@ class FrameTrackingSummary(BaseModel):
     frame_index: int = Field(ge=0)
     timestamp_seconds: float = Field(ge=0.0)
     track_count: int = Field(ge=0)
+    low_conf_count: int = Field(default=0, ge=0)
     tracks: list[TrackedObjectItem] = Field(default_factory=list)
+    low_conf_detections: list[DetectionItem] = Field(default_factory=list)

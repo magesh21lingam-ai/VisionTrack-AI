@@ -64,13 +64,6 @@ export default function App() {
         <MediaLibraryPage
           onOpenInImageLab={handleOpenInImageLab}
           onOpenInVideoLab={handleOpenInVideoLab}
-          onMediaUploaded={(record) => {
-            if (record?.media_type === 'image') {
-              setSelectedMediaId(record.media_id);
-            } else if (record?.media_type === 'video') {
-              setSelectedVideoId(record.media_id);
-            }
-          }}
         />
       )}
 

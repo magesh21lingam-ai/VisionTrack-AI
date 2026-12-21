@@ -7,9 +7,16 @@ import {
   Image as ImageIcon,
   RefreshCw,
   ScanSearch,
+  Trash2,
   UploadCloud,
 } from 'lucide-react';
-import { formatApiError, listMedia, resolveFileUrl, uploadMedia } from '../api/client';
+import {
+  deleteMedia,
+  formatApiError,
+  listMedia,
+  resolveFileUrl,
+  uploadMedia,
+} from '../api/client';
 import { formatBytes, formatDimensions, formatTimestamp } from '../utils/formatters';
 
 const PAGE_SIZE = 12;
@@ -27,6 +34,8 @@ export default function MediaLibraryPage({ onOpenInImageLab, onOpenInVideoLab, o
   const [error, setError] = useState('');
   const [uploadError, setUploadError] = useState('');
   const [copiedId, setCopiedId] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState('');
+  const [deletingId, setDeletingId] = useState('');
   const fileInputRef = useRef(null);
 
   const loadMedia = useCallback(async () => {
@@ -88,6 +97,24 @@ export default function MediaLibraryPage({ onOpenInImageLab, onOpenInVideoLab, o
       setTimeout(() => setCopiedId((prev) => (prev === mediaId ? '' : prev)), 1500);
     } catch {
       setCopiedId('');
+    }
+  };
+
+  const handleDeleteMedia = async (mediaId) => {
+    setDeletingId(mediaId);
+    setError('');
+    try {
+      await deleteMedia(mediaId);
+      setConfirmDeleteId('');
+      if (items.length === 1 && offset > 0) {
+        setOffset((prev) => Math.max(0, prev - PAGE_SIZE));
+      } else {
+        await loadMedia();
+      }
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setDeletingId('');
     }
   };
 
@@ -263,6 +290,39 @@ export default function MediaLibraryPage({ onOpenInImageLab, onOpenInVideoLab, o
                             Analyze in Video Lab
                           </button>
                         )
+                      )}
+
+                      {confirmDeleteId === item.media_id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ borderColor: 'var(--danger, #ef4444)', color: '#fca5a5' }}
+                            disabled={deletingId === item.media_id}
+                            onClick={() => handleDeleteMedia(item.media_id)}
+                          >
+                            <Trash2 size={12} />
+                            {deletingId === item.media_id ? 'Deleting…' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={deletingId === item.media_id}
+                            onClick={() => setConfirmDeleteId('')}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={Boolean(deletingId)}
+                          onClick={() => setConfirmDeleteId(item.media_id)}
+                        >
+                          <Trash2 size={12} />
+                          Delete
+                        </button>
                       )}
                     </div>
                   </div>

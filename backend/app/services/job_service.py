@@ -90,7 +90,38 @@ class JobService:
         )
 
     def submit_target_tracking_job(self, request: TargetTrackingRequest) -> VideoJobResponse:
-        """Validate target video media and enqueue a selected-target tracking job."""
+        """Validate target ROI/selection_frame bounds and enqueue a selected-target tracking job."""
+        record = self._storage.get_record(request.media_id)
+        if record.media_type == "video":
+            upload_path = self._storage.resolve_file_path("uploads", record.stored_filename)
+            metadata = record.metadata
+            if metadata.width is None or metadata.height is None or metadata.frame_count is None:
+                from app.services.video_service import extract_video_metadata
+
+                metadata = extract_video_metadata(upload_path)
+                self._storage.update_media_metadata(record.media_id, metadata)
+
+            if metadata.frame_count is not None and request.selection_frame >= metadata.frame_count:
+                raise VisionTrackError(
+                    f"selection_frame={request.selection_frame} exceeds video frame_count={metadata.frame_count}.",
+                    status_code=422,
+                    error_code="validation_error",
+                    details={
+                        "selection_frame": request.selection_frame,
+                        "frame_count": metadata.frame_count,
+                    },
+                )
+            if request.roi_bbox is not None and metadata.width is not None and metadata.height is not None:
+                from app.services.target_tracking_service import clamp_roi_bbox_to_frame
+
+                clamped_roi = clamp_roi_bbox_to_frame(
+                    request.roi_bbox,
+                    width=metadata.width,
+                    height=metadata.height,
+                )
+                if clamped_roi != request.roi_bbox:
+                    request = request.model_copy(update={"roi_bbox": clamped_roi})
+
         return self._enqueue_job(
             request=request,
             job_type="target_tracking",
@@ -231,6 +262,19 @@ class JobService:
             "backend_used": outcome.backend_used,
             "output_url": outcome.output_url,
             "playback_warning": outcome.playback_warning,
+            "class_colors": dict(outcome.class_colors),
+            "detected_summary": list(outcome.detected_summary),
+            "low_conf_summary": list(outcome.low_conf_summary),
+            "people_summary": outcome.people_summary,
+            "danger_summary": outcome.danger_summary,
+            "object_color_summary": outcome.object_color_summary,
+            "only_open_fingers": outcome.only_open_fingers,
+            "show_folded_labels": outcome.show_folded_labels,
+            "danger_priority_only": outcome.danger_priority_only,
+            "smooth_danger_alerts": outcome.smooth_danger_alerts,
+            "stage_timings_ms": dict(outcome.stage_timings_ms),
+            "tracker_config": dict(outcome.tracker_config),
+            "diagnostics": outcome.diagnostics,
             "completed_at": now,
         }
         if outcome.target_status is not None:

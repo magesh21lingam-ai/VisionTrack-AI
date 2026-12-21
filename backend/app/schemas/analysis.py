@@ -6,21 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.detection import BoundingBox
+from app.schemas.detection import BoundingBox, SupportedColor
 
-SupportedColor = Literal[
-    "red",
-    "orange",
-    "yellow",
-    "green",
-    "blue",
-    "purple",
-    "pink",
-    "white",
-    "gray",
-    "black",
-    "brown",
-]
 AlertStatus = Literal["pending", "confirmed", "dismissed"]
 
 
@@ -168,6 +155,24 @@ class ThreatAlertRecord(BaseModel):
     reviewed_at: str | None = None
     created_at: str
     caveat: str
+
+
+class ThreatAlertEvidenceResponse(BaseModel):
+    """Visual evidence metadata and URLs for a persisted potential-threat alert."""
+
+    alert_id: str
+    report_id: str
+    report_type: str
+    frame_index: int | None = None
+    timestamp_seconds: float | None = None
+    bbox: BoundingBox
+    frame_width: int | None = Field(default=None, ge=1)
+    frame_height: int | None = Field(default=None, ge=1)
+    snapshot_url: str
+    crop_url: str
+    annotated_media_url: str | None = None
+    original_media_url: str | None = None
+    source_kind: Literal["original", "annotated", "missing"] = "original"
 
 
 class ThreatScanRequest(BaseModel):

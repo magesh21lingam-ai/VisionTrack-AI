@@ -273,3 +273,83 @@ def test_serve_file_blocks_traversal_temp_bucket_json_and_missing(
     missing = client.get("/api/v1/files/uploads/missing_file.png")
     assert missing.status_code == 404
     assert str(settings.uploads_dir) not in missing.text
+
+
+def test_list_media_skips_orphaned_missing_uploads_without_touching_reports(
+    isolated_client: tuple[TestClient, Settings],
+) -> None:
+    client, settings = isolated_client
+    keep = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("keep.png", _make_minimal_png(), "image/png")},
+    ).json()
+    orphan = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("orphan.png", _make_minimal_png(), "image/png")},
+    ).json()
+
+    report_path = settings.reports_dir / "historical_report.json"
+    report_path.write_text('{"report_id": "historical_report"}', encoding="utf-8")
+
+    # Simulate manual file deletion from storage/uploads/
+    orphan_upload_path = settings.uploads_dir / orphan["stored_filename"]
+    assert orphan_upload_path.is_file()
+    orphan_upload_path.unlink()
+
+    listing = client.get("/api/v1/media?limit=20&offset=0")
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["total"] == 1
+    assert [item["media_id"] for item in body["items"]] == [keep["media_id"]]
+    assert report_path.is_file()
+
+
+def test_delete_media_removes_file_and_metadata_and_rejects_invalid_ids(
+    isolated_client: tuple[TestClient, Settings],
+) -> None:
+    client, settings = isolated_client
+    uploaded = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("remove.png", _make_minimal_png(), "image/png")},
+    ).json()
+    media_id = uploaded["media_id"]
+    upload_path = settings.uploads_dir / uploaded["stored_filename"]
+    meta_path = settings.storage_root / "metadata" / f"{media_id}.json"
+    assert upload_path.is_file()
+    assert meta_path.is_file()
+
+    del_res = client.delete(f"/api/v1/media/{media_id}")
+    assert del_res.status_code == 200
+    assert del_res.json() == {
+        "deleted": True,
+        "media_id": media_id,
+        "file_deleted": True,
+        "metadata_deleted": True,
+    }
+    assert not upload_path.exists()
+    assert not meta_path.exists()
+    assert client.get(f"/api/v1/media/{media_id}").status_code == 404
+
+    # Deleting when file was already removed manually should still succeed cleanly (no 500)
+    manual = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("manual_gone.png", _make_minimal_png(), "image/png")},
+    ).json()
+    manual_id = manual["media_id"]
+    (settings.uploads_dir / manual["stored_filename"]).unlink()
+    del_manual = client.delete(f"/api/v1/media/{manual_id}")
+    assert del_manual.status_code == 200
+    assert del_manual.json() == {
+        "deleted": True,
+        "media_id": manual_id,
+        "file_deleted": False,
+        "metadata_deleted": True,
+    }
+    assert not (settings.storage_root / "metadata" / f"{manual_id}.json").exists()
+
+    # Path traversal and invalid IDs rejected safely
+    assert client.delete("/api/v1/media/..%2F.env").status_code in {400, 404}
+    assert client.delete("/api/v1/media/..secret").status_code == 400
+    assert client.delete("/api/v1/media/.env").status_code == 400
+    assert client.delete("/api/v1/media/not-a-valid-hex-id").status_code == 404
+    assert client.delete("/api/v1/media/00000000000000000000000000000000").status_code == 404

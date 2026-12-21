@@ -20,6 +20,7 @@ import {
   Palette,
   ScanSearch,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   analyzeColor,
@@ -231,8 +232,8 @@ export default function ImageLabPage({ selectedMediaId, onSelectMediaId, onRefre
       const reportItems = reportData.items ?? [];
       setDetectionReports(reportItems);
 
-      if (!selectedMediaId && imageItems.length > 0) {
-        onSelectMediaId(imageItems[0].media_id);
+      if (selectedMediaId && !imageItems.some((item) => item.media_id === selectedMediaId)) {
+        onSelectMediaId('');
       }
     } catch (err) {
       setError(formatApiError(err));
@@ -299,6 +300,20 @@ export default function ImageLabPage({ selectedMediaId, onSelectMediaId, onRefre
       setFilterReportId('');
     }
   }, [reportsForSelectedMedia]);
+
+  const handleClearWorkspace = () => {
+    onSelectMediaId('');
+    setQuickSummary(null);
+    setQuickStepLabel('');
+    setAnnotatedNonce(0);
+    setAnnotatedLoadError('');
+    setDetectionResult(null);
+    setHandResult(null);
+    setVisibilityResult(null);
+    setColorResult(null);
+    setColorFilterResult(null);
+    setError('');
+  };
 
   const handleInlineUpload = async (file) => {
     if (!file) return;
@@ -775,21 +790,37 @@ export default function ImageLabPage({ selectedMediaId, onSelectMediaId, onRefre
               {images.length === 0 ? (
                 <option value="">No uploaded images yet</option>
               ) : (
-                images.map((img) => (
-                  <option key={img.media_id} value={img.media_id}>
-                    {img.original_filename} ({formatDimensions(img.metadata)}) · {img.media_id.slice(0, 8)}
-                  </option>
-                ))
+                <>
+                  <option value="">Select an uploaded image...</option>
+                  {images.map((img) => (
+                    <option key={img.media_id} value={img.media_id}>
+                      {img.original_filename} ({formatDimensions(img.metadata)}) · {img.media_id.slice(0, 8)}
+                    </option>
+                  ))}
+                </>
               )}
             </select>
           </label>
 
           <div className="field">
             <span className="field-label">Source Info</span>
-            <div className="mono" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              {selectedMedia
-                ? `${formatDimensions(selectedMedia.metadata)} · ${selectedMedia.media_id.slice(0, 12)}…`
-                : 'Select or upload an image'}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+              <div className="mono" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                {selectedMedia
+                  ? `${formatDimensions(selectedMedia.metadata)} · ${selectedMedia.media_id.slice(0, 12)}…`
+                  : 'Select or upload an image'}
+              </div>
+              {selectedMedia && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={handleClearWorkspace}
+                >
+                  <X size={13} />
+                  Clear
+                </button>
+              )}
             </div>
           </div>
         </div>

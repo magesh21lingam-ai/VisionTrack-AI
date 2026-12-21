@@ -1,18 +1,26 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  Eye,
   FileJson,
+  Film,
+  Loader2,
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  Trash2,
   XCircle,
+  ZoomIn,
 } from 'lucide-react';
 import {
+  clearReports,
+  deleteReport,
   formatApiError,
   getEnhancementStatus,
   getReport,
   getThreatAlert,
+  getThreatAlertEvidence,
   getThreatConfig,
   listMedia,
   listReports,
@@ -42,6 +50,14 @@ function alertPillClass(status) {
   return 'pill-warn';
 }
 
+function formatMmSs(seconds) {
+  if (seconds == null || !Number.isFinite(Number(seconds))) return '00:00.0';
+  const total = Math.max(0, Number(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = (total % 60).toFixed(1).padStart(4, '0');
+  return `${String(mins).padStart(2, '0')}:${secs}`;
+}
+
 export default function AlertsReportsPage({ initialReportId = '' }) {
   const [subTab, setSubTab] = useState(initialReportId ? 'reports' : 'threats');
   const [error, setError] = useState('');
@@ -59,6 +75,13 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
   const [alertsTotal, setAlertsTotal] = useState(0);
   const [alertStatusFilter, setAlertStatusFilter] = useState('');
   const [selectedAlert, setSelectedAlert] = useState(null);
+  const [alertEvidence, setAlertEvidence] = useState(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceError, setEvidenceError] = useState('');
+  const [evidenceMediaError, setEvidenceMediaError] = useState('');
+  const [evidenceMode, setEvidenceMode] = useState('full');
+  const inspectReqRef = useRef(0);
+  const evidenceVideoRef = useRef(null);
   const [reviewerName, setReviewerName] = useState('');
   const [reviewNote, setReviewNote] = useState('');
   const [reviewing, setReviewing] = useState(false);
@@ -70,6 +93,10 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
   const [reportsOffset, setReportsOffset] = useState(0);
   const [activeReport, setActiveReport] = useState(null);
   const [loadingReports, setLoadingReports] = useState(false);
+  const [confirmDeleteReportId, setConfirmDeleteReportId] = useState('');
+  const [deletingReportId, setDeletingReportId] = useState('');
+  const [confirmClearReports, setConfirmClearReports] = useState(false);
+  const [clearingReports, setClearingReports] = useState(false);
 
   // Enhancement status state
   const [enhancementStatus, setEnhancementStatus] = useState(null);
@@ -81,10 +108,11 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
   const loadThreatsData = useCallback(async () => {
     setError('');
     try {
-      const [cfg, imgReps, vidReps, alertsRes] = await Promise.all([
+      const [cfg, imgReps, vidReps, trackReps, alertsRes] = await Promise.all([
         getThreatConfig(),
         listReports({ limit: 50, offset: 0, reportType: 'image_detection' }),
         listReports({ limit: 50, offset: 0, reportType: 'video_detection' }),
+        listReports({ limit: 50, offset: 0, reportType: 'video_tracking' }),
         listThreatAlerts({
           limit: 50,
           offset: 0,
@@ -92,9 +120,11 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
         }),
       ]);
       setThreatConfig(cfg);
-      const combined = [...(imgReps.items ?? []), ...(vidReps.items ?? [])].sort((a, b) =>
-        (b.created_at || '').localeCompare(a.created_at || '')
-      );
+      const combined = [
+        ...(imgReps.items ?? []),
+        ...(vidReps.items ?? []),
+        ...(trackReps.items ?? []),
+      ].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
       setScannableReports(combined);
       setScanReportId((prev) =>
         combined.some((r) => r.report_id === prev) ? prev : combined[0]?.report_id || ''
@@ -180,15 +210,55 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
   };
 
   const handleInspectAlert = async (alertId) => {
+    const reqId = ++inspectReqRef.current;
     setError('');
+    setEvidenceMode('full');
+    setAlertEvidence(null);
+    setEvidenceError('');
+    setEvidenceMediaError('');
+    setEvidenceLoading(true);
     try {
       const detail = await getThreatAlert(alertId);
+      if (inspectReqRef.current !== reqId) return;
       setSelectedAlert(detail);
       setReviewNote(detail.review_note || '');
+
+      try {
+        const evidence = await getThreatAlertEvidence(alertId);
+        if (inspectReqRef.current !== reqId) return;
+        setAlertEvidence(evidence);
+      } catch (evErr) {
+        if (inspectReqRef.current !== reqId) return;
+        setEvidenceError(formatApiError(evErr));
+      }
     } catch (err) {
-      setError(formatApiError(err));
+      if (inspectReqRef.current === reqId) {
+        setError(formatApiError(err));
+      }
+    } finally {
+      if (inspectReqRef.current === reqId) {
+        setEvidenceLoading(false);
+      }
     }
   };
+
+  const seekEvidenceVideoToTimestamp = useCallback(() => {
+    const vidEl = evidenceVideoRef.current;
+    const targetTime = alertEvidence?.timestamp_seconds;
+    if (!vidEl || targetTime == null || !Number.isFinite(Number(targetTime))) return;
+    const clamped = Math.max(0, Number(targetTime));
+    try {
+      vidEl.currentTime = clamped;
+    } catch {
+      // Ignore seek errors before metadata is ready
+    }
+  }, [alertEvidence?.timestamp_seconds]);
+
+  useEffect(() => {
+    if (evidenceMode === 'video') {
+      seekEvidenceVideoToTimestamp();
+    }
+  }, [evidenceMode, selectedAlert?.alert_id, seekEvidenceVideoToTimestamp]);
 
   const handleReviewDecision = async (decision) => {
     if (!selectedAlert) return;
@@ -220,6 +290,46 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
       setActiveReport(full);
     } catch (err) {
       setError(formatApiError(err));
+    }
+  };
+
+  const handleDeleteReport = async (reportId) => {
+    setDeletingReportId(reportId);
+    setError('');
+    try {
+      await deleteReport(reportId);
+      setConfirmDeleteReportId('');
+      if (activeReport?.report_id === reportId) {
+        setActiveReport(null);
+      }
+      if (reports.length === 1 && reportsOffset > 0) {
+        setReportsOffset((prev) => Math.max(0, prev - 10));
+      } else {
+        await loadReportsData();
+      }
+      await loadThreatsData();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setDeletingReportId('');
+    }
+  };
+
+  const handleClearAllReports = async () => {
+    setClearingReports(true);
+    setError('');
+    try {
+      await clearReports();
+      setConfirmClearReports(false);
+      setConfirmDeleteReportId('');
+      setActiveReport(null);
+      setReportsOffset(0);
+      await loadReportsData();
+      await loadThreatsData();
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setClearingReports(false);
     }
   };
 
@@ -316,7 +426,7 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
             </div>
             <div className="controls-grid">
               <label className="field" style={{ gridColumn: 'span 2' }}>
-                <span className="field-label">Detection Report (`image_detection` / `video_detection`)</span>
+                <span className="field-label">Detection Report (`image_detection` / `video_detection` / `video_tracking`)</span>
                 <select
                   className="select mono"
                   value={scanReportId}
@@ -324,7 +434,7 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
                   disabled={scannableReports.length === 0}
                 >
                   {scannableReports.length === 0 ? (
-                    <option value="">Run image or video detection first</option>
+                    <option value="">Run image, video, or tracking detection first</option>
                   ) : (
                     scannableReports.map((rep) => (
                       <option key={rep.report_id} value={rep.report_id}>
@@ -459,6 +569,177 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
                     <div>Created: {formatTimestamp(selectedAlert.created_at)}</div>
                   </div>
 
+                  {/* Visual Evidence block */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                      padding: '12px',
+                      borderRadius: '8px',
+                      background: 'var(--bg-inset)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '8px',
+                      }}
+                    >
+                      <strong style={{ fontSize: '13px' }}>Visual Evidence</strong>
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${evidenceMode === 'full' ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            setEvidenceMediaError('');
+                            setEvidenceMode('full');
+                          }}
+                        >
+                          <Eye size={12} />
+                          Frame + Box
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${evidenceMode === 'crop' ? 'btn-primary' : ''}`}
+                          onClick={() => {
+                            setEvidenceMediaError('');
+                            setEvidenceMode('crop');
+                          }}
+                        >
+                          <ZoomIn size={12} />
+                          Zoom Crop
+                        </button>
+                        {alertEvidence?.report_type !== 'image_detection' &&
+                          alertEvidence?.annotated_media_url && (
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${evidenceMode === 'video' ? 'btn-primary' : ''}`}
+                              onClick={() => {
+                                setEvidenceMediaError('');
+                                setEvidenceMode('video');
+                              }}
+                            >
+                              <Film size={12} />
+                              Video Clip
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    {evidenceLoading ? (
+                      <div
+                        className="viewer-frame"
+                        style={{ minHeight: '200px', gap: '8px', color: 'var(--text-muted)' }}
+                      >
+                        <Loader2 size={16} className="spin" />
+                        <span>Loading visual evidence…</span>
+                      </div>
+                    ) : evidenceError || alertEvidence?.source_kind === 'missing' ? (
+                      <div
+                        className="viewer-frame"
+                        style={{
+                          minHeight: '140px',
+                          padding: '16px',
+                          textAlign: 'center',
+                          color: 'var(--text-muted)',
+                          fontSize: '13px',
+                        }}
+                      >
+                        {evidenceError
+                          ? `Source evidence unavailable (${evidenceError}). Audit review controls remain active.`
+                          : 'Underlying media file was deleted or is no longer present on disk. Audit review controls remain active.'}
+                      </div>
+                    ) : alertEvidence ? (
+                      <>
+                        {evidenceMode === 'video' && alertEvidence.annotated_media_url ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                            <div className="viewer-frame" style={{ maxHeight: '340px' }}>
+                              <video
+                                key={`${selectedAlert.alert_id}-${alertEvidence.annotated_media_url}`}
+                                ref={evidenceVideoRef}
+                                src={resolveFileUrl(alertEvidence.annotated_media_url)}
+                                controls
+                                playsInline
+                                preload="metadata"
+                                onLoadedMetadata={seekEvidenceVideoToTimestamp}
+                                onError={() =>
+                                  setEvidenceMediaError('Annotated video clip could not be loaded.')
+                                }
+                                style={{ width: '100%', maxHeight: '320px', objectFit: 'contain' }}
+                              />
+                            </div>
+                            {alertEvidence.frame_index != null && (
+                              <div>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={seekEvidenceVideoToTimestamp}
+                                >
+                                  Jump to frame {alertEvidence.frame_index} (
+                                  {formatMmSs(alertEvidence.timestamp_seconds)})
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : evidenceMediaError ? (
+                          <div
+                            className="viewer-frame"
+                            style={{
+                              minHeight: '160px',
+                              padding: '16px',
+                              textAlign: 'center',
+                              color: 'var(--text-muted)',
+                              fontSize: '13px',
+                            }}
+                          >
+                            {evidenceMediaError}
+                          </div>
+                        ) : (
+                          <div className="viewer-frame" style={{ minHeight: '180px', maxHeight: '340px' }}>
+                            <img
+                              key={`${selectedAlert.alert_id}-${evidenceMode}`}
+                              src={resolveFileUrl(
+                                evidenceMode === 'crop'
+                                  ? alertEvidence.crop_url
+                                  : alertEvidence.snapshot_url
+                              )}
+                              alt={`${selectedAlert.class_name} visual evidence (${evidenceMode})`}
+                              onError={() =>
+                                setEvidenceMediaError(
+                                  'Visual frame snapshot could not be loaded (source media may have been removed).'
+                                )
+                              }
+                              style={{ width: '100%', maxHeight: '320px', objectFit: 'contain' }}
+                            />
+                          </div>
+                        )}
+
+                        <div className="mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                          {alertEvidence.frame_index != null
+                            ? `Frame ${alertEvidence.frame_index}`
+                            : 'Image detection'}
+                          {alertEvidence.timestamp_seconds != null
+                            ? ` · ${Number(alertEvidence.timestamp_seconds).toFixed(1)}s`
+                            : ''}
+                          {' · '}
+                          Source:{' '}
+                          {alertEvidence.source_kind === 'annotated'
+                            ? 'annotated fallback'
+                            : evidenceMode === 'crop'
+                              ? 'original frame (20% zoom crop)'
+                              : evidenceMode === 'video'
+                                ? 'annotated output video'
+                                : 'original frame (box overlaid)'}
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+
                   <div className="banner banner-warn">{selectedAlert.caveat}</div>
 
                   {selectedAlert.status === 'pending' ? (
@@ -530,23 +811,58 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
       {subTab === 'reports' && (
         <div className="grid-2">
           <section className="panel">
-            <div className="panel-header">
+            <div className="panel-header" style={{ flexWrap: 'wrap', gap: '8px' }}>
               <h2 className="panel-title">Persisted Reports</h2>
-              <select
-                className="select"
-                style={{ width: 'auto' }}
-                value={reportTypeFilter}
-                onChange={(e) => {
-                  setReportsOffset(0);
-                  setReportTypeFilter(e.target.value);
-                }}
-              >
-                {REPORT_TYPES.map((rt) => (
-                  <option key={rt || 'all'} value={rt}>
-                    {rt || 'All report types'}
-                  </option>
-                ))}
-              </select>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <select
+                  className="select"
+                  style={{ width: 'auto' }}
+                  value={reportTypeFilter}
+                  onChange={(e) => {
+                    setReportsOffset(0);
+                    setReportTypeFilter(e.target.value);
+                  }}
+                >
+                  {REPORT_TYPES.map((rt) => (
+                    <option key={rt || 'all'} value={rt}>
+                      {rt || 'All report types'}
+                    </option>
+                  ))}
+                </select>
+
+                {confirmClearReports ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ borderColor: 'var(--danger, #ef4444)', color: '#fca5a5' }}
+                      disabled={clearingReports}
+                      onClick={handleClearAllReports}
+                    >
+                      <Trash2 size={12} />
+                      {clearingReports ? 'Clearing…' : 'Confirm Clear All'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={clearingReports}
+                      onClick={() => setConfirmClearReports(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={reportsTotal === 0 || loadingReports || clearingReports || Boolean(deletingReportId)}
+                    onClick={() => setConfirmClearReports(true)}
+                  >
+                    <Trash2 size={12} />
+                    Clear All Reports
+                  </button>
+                )}
+              </div>
             </div>
 
             {reports.length === 0 && !loadingReports ? (
@@ -580,13 +896,47 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
                           {formatTimestamp(rep.created_at)}
                         </td>
                         <td>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => handleInspectReport(rep.report_id)}
-                          >
-                            Inspect
-                          </button>
+                          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => handleInspectReport(rep.report_id)}
+                            >
+                              Inspect
+                            </button>
+                            {confirmDeleteReportId === rep.report_id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ borderColor: 'var(--danger, #ef4444)', color: '#fca5a5' }}
+                                  disabled={deletingReportId === rep.report_id}
+                                  onClick={() => handleDeleteReport(rep.report_id)}
+                                >
+                                  <Trash2 size={12} />
+                                  {deletingReportId === rep.report_id ? 'Deleting…' : 'Confirm'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={deletingReportId === rep.report_id}
+                                  onClick={() => setConfirmDeleteReportId('')}
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={Boolean(deletingReportId) || clearingReports}
+                                onClick={() => setConfirmDeleteReportId(rep.report_id)}
+                              >
+                                <Trash2 size={12} />
+                                Delete
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

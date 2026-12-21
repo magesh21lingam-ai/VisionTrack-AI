@@ -42,3 +42,12 @@ class MediaListResponse(BaseModel):
     total: int = Field(ge=0)
     limit: int = Field(ge=1)
     offset: int = Field(ge=0)
+
+
+class MediaDeleteResponse(BaseModel):
+    """Outcome of deleting an uploaded media file and its metadata record."""
+
+    deleted: bool = True
+    media_id: str
+    file_deleted: bool
+    metadata_deleted: bool

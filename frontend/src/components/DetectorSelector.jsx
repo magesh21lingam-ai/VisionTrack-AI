@@ -17,6 +17,8 @@ export default function DetectorSelector({
   onChangeModel,
   customClassesText,
   onChangeCustomClasses,
+  customClassesPlaceholder = 'person, hand, gold coin, wristwatch',
+  customClassesError = '',
   isVideo = false,
   includeHybrid = false,
   includeAllInOne = false,
@@ -51,10 +53,13 @@ export default function DetectorSelector({
             <input
               className="input"
               type="text"
-              placeholder="person, hand, gold coin, wristwatch"
+              placeholder={customClassesPlaceholder}
               value={customClassesText}
               onChange={(e) => onChangeCustomClasses(e.target.value)}
             />
+            {customClassesError && (
+              <span style={{ fontSize: '12px', color: '#f87171' }}>{customClassesError}</span>
+            )}
           </label>
         )}
       </div>

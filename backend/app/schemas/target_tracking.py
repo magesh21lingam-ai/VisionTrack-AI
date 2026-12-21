@@ -109,6 +109,12 @@ class TargetTrackingRequest(BaseModel):
         default=True,
         description="Whether to draw non-target tracks in dimmed muted gray.",
     )
+    track_buffer: int = Field(
+        default=45,
+        ge=5,
+        le=300,
+        description="Analyzed frames ByteTrack keeps lost tracks alive.",
+    )
     detector_model: DetectorModel = Field(default="yolo26n")
     custom_classes: list[str] | None = Field(default=None)
 

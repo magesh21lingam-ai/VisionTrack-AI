@@ -72,6 +72,32 @@ export async function uploadMedia(file, onUploadProgress) {
   return data;
 }
 
+export async function deleteMedia(mediaId) {
+  const { data } = await api.delete(`/media/${encodeURIComponent(mediaId)}`);
+  return data;
+}
+
+export async function fetchVideoFramePreview(mediaId, frameIndex = 0, { signal } = {}) {
+  const response = await api.get(`/media/${encodeURIComponent(mediaId)}/frame`, {
+    params: { frame_index: Math.max(0, Number(frameIndex) || 0) },
+    responseType: 'blob',
+    signal,
+  });
+  const headers = response.headers || {};
+  const parseHeaderInt = (val) => {
+    if (val === undefined || val === null || val === 'unknown') return null;
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  return {
+    blobUrl: URL.createObjectURL(response.data),
+    width: parseHeaderInt(headers['x-frame-width']),
+    height: parseHeaderInt(headers['x-frame-height']),
+    frameCount: parseHeaderInt(headers['x-frame-count']),
+    frameIndex: parseHeaderInt(headers['x-frame-index']) ?? Math.max(0, Number(frameIndex) || 0),
+  };
+}
+
 export async function listReports({ limit = 20, offset = 0, reportType = null } = {}) {
   const params = { limit, offset };
   if (reportType) params.report_type = reportType;
@@ -81,6 +107,16 @@ export async function listReports({ limit = 20, offset = 0, reportType = null } 
 
 export async function getReport(reportId) {
   const { data } = await api.get(`/reports/${encodeURIComponent(reportId)}`);
+  return data;
+}
+
+export async function deleteReport(reportId) {
+  const { data } = await api.delete(`/reports/${encodeURIComponent(reportId)}`);
+  return data;
+}
+
+export async function clearReports() {
+  const { data } = await api.delete('/reports');
   return data;
 }
 
@@ -178,6 +214,11 @@ export async function listThreatAlerts({ limit = 20, offset = 0, status = null }
 
 export async function getThreatAlert(alertId) {
   const { data } = await api.get(`/threats/alerts/${encodeURIComponent(alertId)}`);
+  return data;
+}
+
+export async function getThreatAlertEvidence(alertId) {
+  const { data } = await api.get(`/threats/alerts/${encodeURIComponent(alertId)}/evidence`);
   return data;
 }
 

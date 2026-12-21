@@ -10,7 +10,12 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, NotFoundError
-from app.schemas.report import ReportListResponse, ReportSummary
+from app.schemas.report import (
+    ReportClearResponse,
+    ReportDeleteResponse,
+    ReportListResponse,
+    ReportSummary,
+)
 
 _VALID_REPORT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -110,3 +115,30 @@ class ReportService:
         total = len(summaries)
         paged = summaries[offset : offset + limit]
         return ReportListResponse(items=paged, total=total, limit=limit, offset=offset)
+
+    def delete_report(self, report_id: str) -> ReportDeleteResponse:
+        """Safely delete a single persisted report JSON inside `reports_dir`."""
+        safe_id = self._validate_report_id(report_id)
+        target_path = (self.reports_dir / f"{safe_id}.json").resolve()
+        if not target_path.is_relative_to(self.reports_dir):
+            raise BadRequestError("Invalid report path.")
+        if not target_path.is_file():
+            raise NotFoundError("Report not found.", details={"report_id": safe_id})
+
+        target_path.unlink()
+        return ReportDeleteResponse(deleted=True, report_id=safe_id)
+
+    def clear_reports(self) -> ReportClearResponse:
+        """Delete all persisted report `.json` files inside `reports_dir`, preserving uploads and `.gitkeep`."""
+        if not self.reports_dir.exists():
+            return ReportClearResponse(cleared=True, deleted_count=0)
+
+        deleted_count = 0
+        for report_file in self.reports_dir.glob("*.json"):
+            resolved = report_file.resolve()
+            if not resolved.is_relative_to(self.reports_dir) or not resolved.is_file():
+                continue
+            resolved.unlink()
+            deleted_count += 1
+
+        return ReportClearResponse(cleared=True, deleted_count=deleted_count)

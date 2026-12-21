@@ -34,7 +34,12 @@ from app.services.detector_loader import (
 )
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
-from app.services.tracking_service import TrackingService, reset_model_tracker
+from app.services.tracking_service import (
+    TrackingService,
+    build_bytetrack_params,
+    reset_model_tracker,
+    temporary_bytetrack_yaml,
+)
 from app.services.video_service import (
     VideoProcessOutcome,
     _ordered_codec_candidates,
@@ -64,6 +69,36 @@ class BaseTargetSegmenter(ABC):
     @abstractmethod
     def propagate_frame(self, frame: np.ndarray, state: Any) -> tuple[BoundingBox | None, Any]:
         """Propagate target segmentation to the next video frame."""
+
+
+def clamp_roi_bbox_to_frame(
+    roi_bbox: BoundingBox,
+    *,
+    width: int,
+    height: int,
+) -> BoundingBox:
+    """Clamp `roi_bbox` into `[0, width] x [0, height]` and reject zero-area boxes with HTTP 422."""
+    cx1 = max(0.0, min(float(width), float(roi_bbox.x1)))
+    cy1 = max(0.0, min(float(height), float(roi_bbox.y1)))
+    cx2 = max(0.0, min(float(width), float(roi_bbox.x2)))
+    cy2 = max(0.0, min(float(height), float(roi_bbox.y2)))
+    if cx2 <= cx1 or cy2 <= cy1:
+        raise VisionTrackError(
+            "roi_bbox lies outside video frame bounds after clamping (x2 <= x1 or y2 <= y1).",
+            status_code=422,
+            error_code="validation_error",
+            details={
+                "frame_width": width,
+                "frame_height": height,
+                "roi_bbox": roi_bbox.model_dump(),
+            },
+        )
+    return BoundingBox(
+        x1=round(cx1, 2),
+        y1=round(cy1, 2),
+        x2=round(cx2, 2),
+        y2=round(cy2, 2),
+    )
 
 
 def compute_iou(box_a: BoundingBox, box_b: BoundingBox) -> float:
@@ -173,6 +208,70 @@ class TargetTrackerStateMachine:
         self.trajectory: deque[TrajectoryPoint] = deque(maxlen=max_stored_points)
         self.live_trail: deque[tuple[int, int]] = deque(maxlen=trajectory_length)
 
+        # Lock diagnostics tracked across frames when active_frames == 0
+        self.selection_frame_seen: bool = False
+        self.selection_frame_raw_detections: int = 0
+        self.selection_frame_track_count: int = 0
+        self.selection_frame_max_iou: float | None = None
+        self.post_selection_frames_analyzed: int = 0
+        self.post_selection_max_tracks: int = 0
+        self.post_selection_max_iou: float | None = None
+
+    def record_raw_selection_detections(self, raw_boxes: list[BoundingBox]) -> None:
+        """Record raw YOLO detection count and max ROI IoU observed on `selection_frame`."""
+        self.selection_frame_raw_detections = len(raw_boxes)
+        if self.roi_bbox is not None:
+            for box in raw_boxes:
+                iou = compute_iou(box, self.roi_bbox)
+                self.selection_frame_max_iou = (
+                    iou
+                    if self.selection_frame_max_iou is None
+                    else max(self.selection_frame_max_iou, iou)
+                )
+
+    def build_lock_diagnostics(
+        self,
+        *,
+        conf_threshold: float,
+        processed_frames: int,
+    ) -> str | None:
+        """Return an actionable diagnostic message if no target lock occurred (`active_frames == 0`)."""
+        if self.active_frames > 0:
+            return None
+        if not self.selection_frame_seen:
+            return (
+                f"Selection frame {self.selection_frame} was not reached/analyzed "
+                f"(processed {processed_frames} frames). Choose a lower Selection Frame or increase Max Frames."
+            )
+        if self.selection_mode == "roi_bbox":
+            if self.selection_frame_raw_detections == 0 and self.selection_frame_track_count == 0:
+                if self.post_selection_max_iou is not None:
+                    return (
+                        f"0 detections met conf_threshold ({conf_threshold:.2f}) on selection_frame "
+                        f"{self.selection_frame}; later frames had tracks up to max IoU "
+                        f"{self.post_selection_max_iou:.3f} vs min_selection_iou {self.min_selection_iou:.2f}."
+                    )
+                if self.post_selection_max_tracks > 0:
+                    return (
+                        f"0 detections met conf_threshold ({conf_threshold:.2f}) on selection_frame "
+                        f"{self.selection_frame}; later frames had tracks but none overlapped the ROI."
+                    )
+                return (
+                    f"0 detections met conf_threshold ({conf_threshold:.2f}) on selection_frame "
+                    f"{self.selection_frame} or subsequent frames. Lower Confidence or switch detector model."
+                )
+            best_iou = self.selection_frame_max_iou or 0.0
+            return (
+                f"Detections existed on selection_frame {self.selection_frame} "
+                f"({self.selection_frame_raw_detections} raw / {self.selection_frame_track_count} tracked), "
+                f"max IoU with ROI was {best_iou:.3f} < min_selection_iou {self.min_selection_iou:.2f}. "
+                "Re-draw ROI over the target or lower Min Selection IoU."
+            )
+        return (
+            f"Track #{self.selection_track_id} was not present among active ByteTrack IDs on or after "
+            f"selection_frame {self.selection_frame} (max tracks/frame seen: {self.post_selection_max_tracks})."
+        )
+
     def _select_initial_candidate(self, tracked_objects: list[TrackedObjectItem]) -> TrackedObjectItem | None:
         if self.selection_track_id is not None:
             for item in tracked_objects:
@@ -247,6 +346,25 @@ class TargetTrackerStateMachine:
                 timestamp_seconds=timestamp_seconds,
                 state=self.state,
             )
+
+        self.post_selection_frames_analyzed += 1
+        self.post_selection_max_tracks = max(self.post_selection_max_tracks, len(tracked_objects))
+        if self.roi_bbox is not None and tracked_objects:
+            frame_best_iou = max(compute_iou(item.bbox, self.roi_bbox) for item in tracked_objects)
+            self.post_selection_max_iou = (
+                frame_best_iou
+                if self.post_selection_max_iou is None
+                else max(self.post_selection_max_iou, frame_best_iou)
+            )
+            if frame_index == self.selection_frame:
+                self.selection_frame_max_iou = (
+                    frame_best_iou
+                    if self.selection_frame_max_iou is None
+                    else max(self.selection_frame_max_iou, frame_best_iou)
+                )
+        if frame_index == self.selection_frame:
+            self.selection_frame_seen = True
+            self.selection_frame_track_count = len(tracked_objects)
 
         # Initial target lock
         if self.locked_class_name is None:
@@ -479,6 +597,22 @@ def draw_target_overlay(
                 1,
                 cv2.LINE_AA,
             )
+    elif state == "searching":
+        candidate_color = (255, 200, 60)
+        for item in tracked_objects:
+            ox1, oy1 = int(round(item.bbox.x1)), int(round(item.bbox.y1))
+            ox2, oy2 = int(round(item.bbox.x2)), int(round(item.bbox.y2))
+            cv2.rectangle(annotated, (ox1, oy1), (ox2, oy2), candidate_color, 1)
+            cv2.putText(
+                annotated,
+                f"#{item.track_id} {item.class_name} {item.confidence:.2f}",
+                (ox1, max(14, oy1 - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                candidate_color,
+                1,
+                cv2.LINE_AA,
+            )
 
     if state in {"active", "reacquired"}:
         highlight = (40, 220, 80) if state == "active" else (0, 215, 255)
@@ -665,6 +799,23 @@ class TargetTrackingService:
                 raise BadRequestError("Video contains no readable frames.")
 
             src_h, src_w = int(first_frame.shape[0]), int(first_frame.shape[1])
+            if metadata.frame_count is not None and request.selection_frame >= metadata.frame_count:
+                raise VisionTrackError(
+                    f"selection_frame={request.selection_frame} exceeds video frame_count={metadata.frame_count}.",
+                    status_code=422,
+                    error_code="validation_error",
+                    details={
+                        "selection_frame": request.selection_frame,
+                        "frame_count": metadata.frame_count,
+                    },
+                )
+
+            clamped_source_roi = (
+                clamp_roi_bbox_to_frame(request.roi_bbox, width=src_w, height=src_h)
+                if request.roi_bbox is not None
+                else None
+            )
+
             max_w = self._settings.video_process_max_width
             if src_w > max_w:
                 scale = max_w / src_w
@@ -689,7 +840,7 @@ class TargetTrackingService:
             )
 
             scaled_roi = _scale_roi_bbox(
-                request.roi_bbox,
+                clamped_source_roi,
                 src_size=(src_w, src_h),
                 dst_size=writer_frame_size,
             )
@@ -707,8 +858,14 @@ class TargetTrackingService:
                 max_stored_points=request.max_stored_points,
             )
 
+            tracker_params = build_bytetrack_params(
+                conf,
+                low_conf_threshold=None,
+                track_buffer=request.track_buffer,
+            )
+
             inference_lock = self._model_manager.get_inference_lock(model_key)
-            with inference_lock:
+            with inference_lock, temporary_bytetrack_yaml(self._settings.temp_dir, tracker_params) as tracker_yaml_path:
                 model, _key, weights_filename = load_detector_for_request(
                     self._settings,
                     self._model_manager,
@@ -741,10 +898,13 @@ class TargetTrackingService:
                         else:
                             working_frame = current_frame
 
-                        if frame_index % request.frame_stride == 0:
+                        if (
+                            frame_index % request.frame_stride == 0
+                            or frame_index == request.selection_frame
+                        ):
                             results = model.track(
                                 source=working_frame,
-                                tracker="bytetrack.yaml",
+                                tracker=str(tracker_yaml_path),
                                 persist=True,
                                 conf=conf,
                                 imgsz=imgsz,
@@ -754,6 +914,25 @@ class TargetTrackingService:
                             )
                             if not results:
                                 raise VisionTrackError("YOLO tracker produced no result.")
+
+                            if frame_index == request.selection_frame:
+                                raw_boxes: list[BoundingBox] = []
+                                boxes_obj = getattr(results[0], "boxes", None)
+                                if boxes_obj is not None and getattr(boxes_obj, "xyxy", None) is not None:
+                                    xyxy_rows = boxes_obj.xyxy
+                                    if hasattr(xyxy_rows, "tolist"):
+                                        xyxy_rows = xyxy_rows.tolist()
+                                    for row in xyxy_rows:
+                                        if len(row) >= 4:
+                                            raw_boxes.append(
+                                                BoundingBox(
+                                                    x1=float(row[0]),
+                                                    y1=float(row[1]),
+                                                    x2=float(row[2]),
+                                                    y2=float(row[3]),
+                                                )
+                                            )
+                                state_machine.record_raw_selection_detections(raw_boxes)
 
                             tracked_items = TrackingService._extract_tracked_items(
                                 results[0], class_filter=None
@@ -862,9 +1041,15 @@ class TargetTrackingService:
             notes.append(YOLOE_PF_CAVEAT)
         if request.frame_stride > 1:
             notes.append(
-                f"frame_stride={request.frame_stride} was used; skipping frames reduces effective "
-                "ByteTrack track_buffer duration and can increase target reacquisition triggers."
+                f"frame_stride={request.frame_stride} was used; track_buffer={tracker_params['track_buffer']} "
+                f"applies per analyzed step (~{request.frame_stride * tracker_params['track_buffer']} raw frames), "
+                "while skipping frames increases inter-step object displacement and can trigger target reacquisition."
             )
+
+        diagnostics = state_machine.build_lock_diagnostics(
+            conf_threshold=conf,
+            processed_frames=processed_frames,
+        )
 
         self._storage.update_media_metadata(
             record.media_id,
@@ -883,6 +1068,7 @@ class TargetTrackingService:
             "report_id": active_report_id,
             "report_type": "target_tracking",
             "tracker_name": "bytetrack",
+            "tracker_config": tracker_params,
             "selection_mode": state_machine.selection_mode,
             "media_id": record.media_id,
             "detector_model": request.detector_model,
@@ -894,6 +1080,16 @@ class TargetTrackingService:
             "imgsz": imgsz,
             "frame_stride": request.frame_stride,
             "max_frames": request.max_frames,
+            "preferred_codec": request.preferred_codec,
+            "track_id": request.track_id,
+            "roi_bbox": clamped_source_roi.model_dump() if clamped_source_roi is not None else None,
+            "selection_frame": request.selection_frame,
+            "min_selection_iou": request.min_selection_iou,
+            "hsv_reacq_similarity": request.color_similarity_threshold,
+            "reacq_window": request.reacquisition_max_frames,
+            "dim_non_target_tracks": request.show_other_tracks,
+            "draw_target_trail": request.draw_trajectory,
+            "diagnostics": diagnostics,
             "frames_processed": processed_frames,
             "frames_analyzed": sampled_frames,
             "active_frames": state_machine.active_frames,
@@ -945,4 +1141,6 @@ class TargetTrackingService:
             output_url=output_url,
             playback_warning=playback_warning,
             target_status=state_machine.state,
+            tracker_config=tracker_params,
+            diagnostics=diagnostics,
         )

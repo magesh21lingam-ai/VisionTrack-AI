@@ -24,3 +24,17 @@ class ReportListResponse(BaseModel):
     total: int = Field(ge=0)
     limit: int = Field(ge=1)
     offset: int = Field(ge=0)
+
+
+class ReportDeleteResponse(BaseModel):
+    """Outcome of deleting a single persisted report JSON."""
+
+    deleted: bool = True
+    report_id: str
+
+
+class ReportClearResponse(BaseModel):
+    """Outcome of clearing all persisted report JSON files."""
+
+    cleared: bool = True
+    deleted_count: int = Field(ge=0)

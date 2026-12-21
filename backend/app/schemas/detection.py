@@ -8,6 +8,19 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 DetectorModel = Literal["yolo26n", "yoloe26s", "yoloe26s_pf"]
 ImageDetectorModel = Literal["yolo26n", "yoloe26s", "yoloe26s_pf", "hybrid"]
+SupportedColor = Literal[
+    "black",
+    "white",
+    "gray",
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "blue",
+    "purple",
+    "pink",
+    "brown",
+]
 _MAX_CUSTOM_CLASSES = 30
 _MAX_CUSTOM_CLASS_LEN = 40
 
@@ -74,6 +87,30 @@ class DetectionItem(BaseModel):
     tier: Literal["primary", "low_conf"] | None = Field(
         default=None,
         description="Confidence tier when two-tier scanning is enabled.",
+    )
+    color: SupportedColor | None = Field(
+        default=None,
+        description="Optional estimated dominant object colour when object colour detection is enabled.",
+    )
+    color_share: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Fraction of inner-crop pixels matching `color` in [0.0, 1.0].",
+    )
+    custom_color_hex: str | None = Field(
+        default=None,
+        description="Optional matched custom `#rrggbb` shade when custom hex matching is enabled.",
+    )
+    custom_color_label: str | None = Field(
+        default=None,
+        description="Optional friendly label for `custom_color_hex`.",
+    )
+    custom_color_share: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Fraction of inner-crop pixels matching `custom_color_hex` in [0.0, 1.0].",
     )
 
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, Response
 
 from app.core.config import Settings, get_settings
 from app.schemas.analysis import (
     AlertStatus,
+    ThreatAlertEvidenceResponse,
     ThreatAlertListResponse,
     ThreatAlertRecord,
     ThreatAlertReviewRequest,
@@ -17,14 +18,19 @@ from app.schemas.analysis import (
     ThreatScanResponse,
 )
 from app.services.report_service import ReportService
+from app.services.storage_service import StorageService
 from app.services.threat_service import ThreatService
 
 router = APIRouter(prefix="/threats", tags=["Threat Alerts"])
 
 
 def get_threat_service(settings: Annotated[Settings, Depends(get_settings)]) -> ThreatService:
-    """Provide a ThreatService bound to report persistence."""
-    return ThreatService(settings=settings, report_service=ReportService(settings))
+    """Provide a ThreatService bound to report and storage persistence."""
+    return ThreatService(
+        settings=settings,
+        report_service=ReportService(settings),
+        storage_service=StorageService(settings),
+    )
 
 
 @router.get(
@@ -105,4 +111,44 @@ def review_threat_alert(
         decision=payload.decision,
         reviewer_name=payload.reviewer_name,
         review_note=payload.review_note,
+    )
+
+
+@router.get(
+    "/alerts/{alert_id}/evidence",
+    response_model=ThreatAlertEvidenceResponse,
+    summary="Get visual evidence metadata for a threat alert",
+    description=(
+        "Returns timestamp, frame dimensions, snapshot URL, zoom crop URL, and annotated/original "
+        "media URLs without running ML inference."
+    ),
+)
+def get_threat_alert_evidence(
+    alert_id: str,
+    threat_service: Annotated[ThreatService, Depends(get_threat_service)],
+) -> ThreatAlertEvidenceResponse:
+    """Retrieve read-only visual evidence metadata for an alert or 404."""
+    return threat_service.get_alert_evidence(alert_id)
+
+
+@router.get(
+    "/alerts/{alert_id}/frame",
+    summary="Render JPEG visual evidence snapshot or zoom crop for a threat alert",
+    description=(
+        "Decodes the alert's source image or exact video frame via OpenCV and returns either "
+        "`mode=full` (frame with alert box) or `mode=crop` (20%-padded object crop) as JPEG."
+    ),
+    responses={200: {"content": {"image/jpeg": {}}}},
+)
+def get_threat_alert_frame(
+    alert_id: str,
+    threat_service: Annotated[ThreatService, Depends(get_threat_service)],
+    mode: Annotated[Literal["full", "crop"], Query()] = "full",
+) -> Response:
+    """Serve read-only JPEG frame evidence or zoom crop for human review."""
+    jpeg_bytes = threat_service.render_alert_frame_jpeg(alert_id, mode=mode)
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
     )

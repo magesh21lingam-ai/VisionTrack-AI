@@ -64,3 +64,30 @@ export function getClassColorHex(className) {
   }
   return DETECTION_CLASS_PALETTE[h % DETECTION_CLASS_PALETTE.length];
 }
+
+export function resolveLegendColorHex(classColorsMap, className) {
+  const norm = String(className || '').trim().toLowerCase();
+  if (classColorsMap && typeof classColorsMap === 'object' && classColorsMap[norm]) {
+    return classColorsMap[norm];
+  }
+  return getClassColorHex(className);
+}
+
+export function formatObjectCountLabel(name, count) {
+  const raw = String(name || '');
+  if (count === 1) return `1 ${raw}`;
+  const lower = raw.toLowerCase();
+  if (
+    lower.endsWith('s') ||
+    lower.endsWith('sh') ||
+    lower.endsWith('ch') ||
+    lower.endsWith('x') ||
+    lower.endsWith('z')
+  ) {
+    return `${count} ${raw}`;
+  }
+  if (raw.length >= 2 && /[^aeiou]y$/.test(lower)) {
+    return `${count} ${raw.slice(0, -1)}ies`;
+  }
+  return `${count} ${raw}s`;
+}

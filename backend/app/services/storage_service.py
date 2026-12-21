@@ -15,7 +15,7 @@ from fastapi import UploadFile
 
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, NotFoundError, PayloadTooLargeError
-from app.schemas.media import MediaListResponse, MediaMetadata, MediaRecord
+from app.schemas.media import MediaDeleteResponse, MediaListResponse, MediaMetadata, MediaRecord
 from app.utils.file_validation import (
     classify_extension,
     extract_image_dimensions,
@@ -186,6 +186,22 @@ class StorageService:
         self._write_metadata_record(updated)
         return updated
 
+    def _safe_upload_candidate(self, stored_filename: str) -> Path | None:
+        if (
+            not stored_filename
+            or "/" in stored_filename
+            or "\\" in stored_filename
+            or ".." in stored_filename
+            or stored_filename.startswith(".")
+            or Path(stored_filename).is_absolute()
+        ):
+            return None
+        uploads_dir = self._bucket_directory("uploads")
+        candidate = (uploads_dir / stored_filename).resolve()
+        if not candidate.is_relative_to(uploads_dir):
+            return None
+        return candidate
+
     def list_records(
         self,
         *,
@@ -193,7 +209,7 @@ class StorageService:
         offset: int = 0,
         media_type: Literal["image", "video"] | None = None,
     ) -> MediaListResponse:
-        """Return paginated media records ordered newest first."""
+        """Return paginated media records whose upload file exists on disk, newest first."""
         if not self.metadata_dir.exists():
             return MediaListResponse(items=[], total=0, limit=limit, offset=offset)
 
@@ -202,12 +218,60 @@ class StorageService:
             record = MediaRecord.model_validate_json(meta_file.read_text(encoding="utf-8"))
             if media_type is not None and record.media_type != media_type:
                 continue
+            upload_path = self._safe_upload_candidate(record.stored_filename)
+            if upload_path is None or not upload_path.is_file():
+                continue
             records.append(record)
 
         records.sort(key=lambda item: item.created_at, reverse=True)
         total = len(records)
         paged = records[offset : offset + limit]
         return MediaListResponse(items=paged, total=total, limit=limit, offset=offset)
+
+    def delete_media(self, media_id: str) -> MediaDeleteResponse:
+        """Safely delete an uploaded file (if present) and its metadata record without touching reports."""
+        if (
+            not media_id
+            or "/" in media_id
+            or "\\" in media_id
+            or ".." in media_id
+            or media_id.startswith(".")
+        ):
+            raise BadRequestError("Invalid media_id.")
+
+        record = self.get_record(media_id)
+        upload_path = self._safe_upload_candidate(record.stored_filename)
+        if upload_path is None:
+            raise BadRequestError("Invalid upload file path.")
+
+        file_deleted = False
+        if upload_path.is_file():
+            upload_path.unlink()
+            file_deleted = True
+
+        meta_path = (self.metadata_dir / f"{media_id}.json").resolve()
+        if not meta_path.is_relative_to(self.metadata_dir):
+            raise BadRequestError("Invalid metadata path.")
+
+        metadata_deleted = False
+        if meta_path.is_file():
+            meta_path.unlink()
+            metadata_deleted = True
+
+        logger.info(
+            "Deleted uploaded media record",
+            extra={
+                "media_id": media_id,
+                "file_deleted": file_deleted,
+                "metadata_deleted": metadata_deleted,
+            },
+        )
+        return MediaDeleteResponse(
+            deleted=True,
+            media_id=media_id,
+            file_deleted=file_deleted,
+            metadata_deleted=metadata_deleted,
+        )
 
     def resolve_file_path(self, bucket: str, filename: str) -> Path:
         """Resolve a downloadable/servable file inside an allowed bucket without path traversal."""

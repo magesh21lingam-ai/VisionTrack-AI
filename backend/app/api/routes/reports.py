@@ -7,7 +7,11 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query
 
 from app.core.config import Settings, get_settings
-from app.schemas.report import ReportListResponse
+from app.schemas.report import (
+    ReportClearResponse,
+    ReportDeleteResponse,
+    ReportListResponse,
+)
 from app.services.report_service import ReportService
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
@@ -45,3 +49,30 @@ def get_report(
 ) -> dict[str, Any]:
     """Retrieve a single analysis report JSON payload or return 404."""
     return report_service.get_report(report_id)
+
+
+@router.delete(
+    "/{report_id}",
+    response_model=ReportDeleteResponse,
+    summary="Delete a persisted analysis report",
+    description="Safely deletes a single persisted report JSON inside `storage/reports/` without touching `storage/uploads/`.",
+)
+def delete_report(
+    report_id: str,
+    report_service: Annotated[ReportService, Depends(get_report_service)],
+) -> ReportDeleteResponse:
+    """Delete a single report JSON or return 404/400."""
+    return report_service.delete_report(report_id)
+
+
+@router.delete(
+    "",
+    response_model=ReportClearResponse,
+    summary="Clear all persisted analysis reports",
+    description="Deletes all persisted `.json` files in `storage/reports/` without touching `storage/uploads/`.",
+)
+def clear_reports(
+    report_service: Annotated[ReportService, Depends(get_report_service)],
+) -> ReportClearResponse:
+    """Clear all persisted report JSON files cleanly."""
+    return report_service.clear_reports()
