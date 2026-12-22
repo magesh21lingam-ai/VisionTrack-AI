@@ -28,6 +28,8 @@ from app.schemas.tracking import (
     TrajectoryPoint,
     VideoTrackingRequest,
 )
+from app.schemas.video import DEFAULT_DANGER_WATCHLIST
+from app.services.association_service import PersonWeaponAssociator
 from app.services.detection_service import split_detection_tiers
 from app.services.detector_loader import (
     YOLOE_CAVEAT,
@@ -59,13 +61,21 @@ from app.services.video_service import (
     evaluate_banner_hold_step,
     extract_video_metadata,
     is_danger_watchlist_item,
+    primary_detector_outputs_person,
     resolve_priority_frame_items,
+    run_video_person_track_pass,
     select_video_writer,
     summarize_object_colors,
     summarize_video_classes,
     summarize_video_danger,
 )
-from app.utils.image_ops import FINGER_COLORS_HEX, assign_frame_class_colors, draw_detections_overlay, hex_to_bgr
+from app.utils.image_ops import (
+    FINGER_COLORS_HEX,
+    assign_frame_class_colors,
+    draw_detections_overlay,
+    draw_person_weapon_links_overlay,
+    hex_to_bgr,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -342,6 +352,7 @@ def draw_tracking_overlay(
     danger_priority_only: bool = False,
     forced_danger_track_ids: frozenset[int] = frozenset(),
     force_banner: bool = False,
+    person_weapon_links: Sequence[Any] | None = None,
 ) -> Any:
     """Draw trajectories, tracked boxes/pills, danger highlights, low-conf, and people overlays."""
     import cv2
@@ -371,6 +382,7 @@ def draw_tracking_overlay(
         and not extra_items
         and not hand_items
         and active_finger_tracker is None
+        and not person_weapon_links
         and not (danger_enabled and watchlist and force_banner)
     ):
         return frame.copy()
@@ -421,6 +433,8 @@ def draw_tracking_overlay(
             color=getattr(item, "color", None),
             custom_color_hex=getattr(item, "custom_color_hex", None),
             custom_color_label=getattr(item, "custom_color_label", None),
+            associated_person_track_id=getattr(item, "associated_person_track_id", None),
+            association_status=getattr(item, "association_status", None),
             bbox=item.bbox,
             display_label=f"#{item.track_id} {item.class_name} {item.confidence * 100:.1f}%",
         )
@@ -438,6 +452,8 @@ def draw_tracking_overlay(
         forced_danger_track_ids=forced_danger_track_ids,
         force_banner=force_banner,
     )
+    if person_weapon_links:
+        annotated = draw_person_weapon_links_overlay(annotated, person_weapon_links)
     draw_kwargs = {"danger_banner": danger_banner} if danger_banner else {}
     annotated = draw_detections_overlay(
         annotated,
@@ -570,6 +586,12 @@ class TrackingService:
 
         self._settings.ensure_directories()
         resolve_detector_weights_path(self._settings, request.detector_model)
+        primary_supports_person = primary_detector_outputs_person(
+            request.detector_model, request.custom_classes
+        )
+        needs_person_pass = bool(request.associate_person_weapon and not primary_supports_person)
+        if needs_person_pass:
+            resolve_detector_weights_path(self._settings, "yolo26n")
         if request.include_faces:
             self._mediapipe._resolve_model_path(self._settings.mediapipe_face_model)
         if request.include_hands:
@@ -647,6 +669,8 @@ class TrackingService:
         track_accumulators: dict[int, _TrackAccumulator] = {}
         per_frame_summaries: list[FrameTrackingSummary] = []
         sampled_results: dict[int, tuple[list[TrackedObjectItem], list[DetectionItem]]] = {}
+        person_tracks_by_frame: dict[int, list[Any]] = {}
+        sampled_frame_order: list[int] = []
         per_frame_tracked_lists: list[list[TrackedObjectItem]] = []
         per_frame_low_conf_lists: list[list[DetectionItem]] = []
         forced_hits_by_frame: dict[int, frozenset[int]] = {}
@@ -658,7 +682,12 @@ class TrackingService:
         cancelled = False
         pass1_frames = 0
         total_low_conf = 0
-        total_passes = 2 + (1 if request.include_faces else 0) + (1 if request.include_hands else 0)
+        total_passes = (
+            2
+            + (1 if needs_person_pass else 0)
+            + (1 if request.include_faces else 0)
+            + (1 if request.include_hands else 0)
+        )
         pass_slice = 100.0 / total_passes
         stage_timings_ms: dict[str, float] = {}
         start_time = time.perf_counter()
@@ -790,11 +819,30 @@ class TrackingService:
                             names = getattr(result, "names", None) or {
                                 d.class_id: d.class_name for d in primary_dets
                             }
-                            tracked_items = self._extract_tracker_output(
-                                tracks_array,
-                                names=names,
-                                class_filter=class_filter_set,
-                            )
+                            if request.associate_person_weapon and primary_supports_person:
+                                all_tracked_items = self._extract_tracker_output(
+                                    tracks_array,
+                                    names=names,
+                                    class_filter=None,
+                                )
+                                person_tracks_by_frame[frame_index] = [
+                                    t for t in all_tracked_items if t.class_name.strip().lower() == "person"
+                                ]
+                                tracked_items = (
+                                    [
+                                        t
+                                        for t in all_tracked_items
+                                        if t.class_name.lower() in class_filter_set
+                                    ]
+                                    if class_filter_set is not None
+                                    else all_tracked_items
+                                )
+                            else:
+                                tracked_items = self._extract_tracker_output(
+                                    tracks_array,
+                                    names=names,
+                                    class_filter=class_filter_set,
+                                )
                             forced_ids_here, kept_here = update_danger_hysteresis_step(
                                 tracked_items,
                                 active_danger_tracks=active_danger_tracks,
@@ -854,6 +902,7 @@ class TrackingService:
                                 seen_classes.add(item.class_name)
 
                             sampled_results[frame_index] = (tracked_items, low_conf_dets)
+                            sampled_frame_order.append(frame_index)
                             per_frame_tracked_lists.append(tracked_items)
                             per_frame_low_conf_lists.append(low_conf_dets)
                             total_low_conf += len(low_conf_dets)
@@ -930,12 +979,65 @@ class TrackingService:
         hand_peak_per_frame = 0
         hand_frames_present = 0
         hand_zero_frames = 0
+        next_pass_idx = 1
+        sampled_indices = set(sampled_results.keys())
+
+        if needs_person_pass:
+            self._model_manager.unload_all()
+            person_conf = max(0.05, min(0.95, self._settings.yolo_confidence_threshold))
+            person_tracker_params = build_bytetrack_params(
+                person_conf,
+                track_buffer=request.track_buffer,
+            )
+
+            def _make_person_tracker(p_conf: float) -> Any:
+                if "tracker_params" in inspect.signature(create_bytetrack_tracker).parameters:
+                    return create_bytetrack_tracker(p_conf, tracker_params=person_tracker_params)
+                return create_bytetrack_tracker(p_conf)
+
+            (
+                person_tracks_by_frame,
+                person_pass_ms,
+                cancelled,
+            ) = run_video_person_track_pass(
+                settings=self._settings,
+                model_manager=self._model_manager,
+                input_path=input_path,
+                sampled_frame_indices=sampled_indices,
+                target_size=target_size,
+                max_frames=request.max_frames,
+                person_conf=person_conf,
+                imgsz=imgsz,
+                use_nms=request.use_nms,
+                track_buffer=request.track_buffer,
+                tracker_factory=_make_person_tracker,
+                cancel_event=cancel_event,
+                progress_callback=progress_callback,
+                progress_range=(pass_slice * next_pass_idx, pass_slice * (next_pass_idx + 1)),
+                total_frames_target=total_frames_target,
+            )
+            stage_timings_ms["person_pass_ms"] = person_pass_ms
+            next_pass_idx += 1
+            if cancelled:
+                elapsed_cancel = round(max(time.perf_counter() - start_time, 0.001), 3)
+                return VideoProcessOutcome(
+                    status="cancelled",
+                    report_id=None,
+                    processed_frames=pass1_frames,
+                    sampled_frames=sampled_frames,
+                    total_frames=total_frames_target,
+                    progress_pct=0.0,
+                    fps_effective=round(pass1_frames / elapsed_cancel, 3) if pass1_frames > 0 else None,
+                    elapsed_seconds=elapsed_cancel,
+                    codec_used=None,
+                    backend_used=None,
+                    output_url=None,
+                    playback_warning=None,
+                )
 
         if request.include_faces or request.include_hands:
-            # Evict primary detector (MAX_ACTIVE_MODELS=1) before loading MediaPipe tasks.
+            # Evict primary/person detector (MAX_ACTIVE_MODELS=1) before loading MediaPipe tasks.
             self._model_manager.unload_all()
-            sampled_indices = set(sampled_results.keys())
-            next_pass_idx = 1
 
             if request.include_faces:
                 (
@@ -1026,6 +1128,69 @@ class TrackingService:
                         playback_warning=None,
                     )
 
+        # Optional pure geometry/temporal Person-to-Weapon association across sampled frames
+        person_weapon_associations: list[dict[str, Any]] = []
+        person_source = "none"
+        links_by_frame: dict[int, list[dict[str, Any]]] = {}
+        if request.associate_person_weapon:
+            person_source = (
+                "primary_detector" if primary_supports_person else "yolo26n_sequential_pass"
+            )
+            assoc_watchlist = (
+                danger_watchlist_set
+                if danger_watchlist_set
+                else frozenset(DEFAULT_DANGER_WATCHLIST)
+            )
+            associator = PersonWeaponAssociator(
+                min_association_score=request.association_min_score,
+            )
+            for step_idx, f_idx in enumerate(sampled_frame_order):
+                tracked_items, low_items = sampled_results[f_idx]
+                forced_ids_here = forced_hits_by_frame.get(f_idx, frozenset())
+                weapon_pairs: list[tuple[int, TrackedObjectItem]] = [
+                    (tr_idx, item)
+                    for tr_idx, item in enumerate(tracked_items)
+                    if is_danger_watchlist_item(
+                        item,
+                        watchlist_set=assoc_watchlist,
+                        min_conf=danger_min_conf,
+                        forced_danger_track_ids=forced_ids_here,
+                    )
+                ]
+                decisions = associator.update_frame(
+                    frame_index=f_idx,
+                    weapons=[item for _, item in weapon_pairs],
+                    persons=person_tracks_by_frame.get(f_idx, []),
+                    hands=hands_by_frame.get(f_idx, []),
+                    frame_w=target_size[0],
+                    frame_h=target_size[1],
+                )
+                updated_tracks = list(tracked_items)
+                frame_links: list[dict[str, Any]] = []
+                for (tr_idx, tr_item), dec in zip(weapon_pairs, decisions, strict=True):
+                    updated_tracks[tr_idx] = tr_item.model_copy(update=dec.to_metadata_dict())
+                    if (
+                        dec.association_status == "linked"
+                        and dec.associated_person_bbox is not None
+                    ):
+                        frame_links.append(
+                            {
+                                "weapon_bbox": dec.weapon_bbox,
+                                "person_bbox": dec.associated_person_bbox,
+                                "person_track_id": dec.associated_person_track_id,
+                                "hand_anchor": dec.hand_anchor,
+                                "association_method": dec.association_method,
+                            }
+                        )
+                sampled_results[f_idx] = (updated_tracks, low_items)
+                per_frame_tracked_lists[step_idx] = updated_tracks
+                per_frame_summaries[step_idx] = per_frame_summaries[step_idx].model_copy(
+                    update={"tracks": updated_tracks}
+                )
+                links_by_frame[f_idx] = frame_links
+
+            person_weapon_associations = associator.build_summary()
+
         # Compute deterministic video-wide FNV-1a colors across all unique classes in the clip.
         class_colors = assign_frame_class_colors(seen_classes)
         for finger_name in request.selected_fingers:
@@ -1080,6 +1245,7 @@ class TrackingService:
             last_low_conf: list[DetectionItem] = []
             last_faces: list[FaceDetectionItem] = []
             last_hands: list[HandDetectionItem] = []
+            last_links: list[dict[str, Any]] = []
             finger_tracker = (
                 MultiFingerVideoTracker(
                     selected_fingers=request.selected_fingers,
@@ -1123,6 +1289,7 @@ class TrackingService:
                     last_forced_ids = forced_hits_by_frame.get(frame_index, frozenset())
                     last_faces = faces_by_frame.get(frame_index, [])
                     last_hands = hands_by_frame.get(frame_index, [])
+                    last_links = links_by_frame.get(frame_index, [])
                     if finger_tracker is not None:
                         finger_tracker.update_analyzed_frame(
                             last_hands,
@@ -1181,6 +1348,7 @@ class TrackingService:
                     danger_priority_only=priority_mode,
                     forced_danger_track_ids=last_forced_ids,
                     force_banner=hold_banner_this_step,
+                    person_weapon_links=last_links,
                 )
                 writer.write(annotated_frame)
                 processed_frames += 1
@@ -1393,6 +1561,12 @@ class TrackingService:
             "people_summary": people_summary.model_dump(),
             "danger_summary": danger_summary.model_dump(),
             "object_color_summary": object_color_summary.model_dump(),
+            "associate_person_weapon": request.associate_person_weapon,
+            "association_min_score": (
+                request.association_min_score if request.associate_person_weapon else None
+            ),
+            "person_source": person_source,
+            "person_weapon_associations": person_weapon_associations,
             "stage_timings_ms": stage_timings_ms,
             "codec_used": codec_used,
             "backend_used": backend_used,
@@ -1445,6 +1619,8 @@ class TrackingService:
             show_folded_labels=request.show_folded_labels,
             danger_priority_only=priority_mode,
             smooth_danger_alerts=request.smooth_danger_alerts,
+            person_weapon_associations=person_weapon_associations,
+            person_source=person_source,
             stage_timings_ms=stage_timings_ms,
             tracker_config=tracker_params,
         )

@@ -272,6 +272,8 @@ class JobService:
             "show_folded_labels": outcome.show_folded_labels,
             "danger_priority_only": outcome.danger_priority_only,
             "smooth_danger_alerts": outcome.smooth_danger_alerts,
+            "person_weapon_associations": list(outcome.person_weapon_associations),
+            "person_source": outcome.person_source,
             "stage_timings_ms": dict(outcome.stage_timings_ms),
             "tracker_config": dict(outcome.tracker_config),
             "diagnostics": outcome.diagnostics,

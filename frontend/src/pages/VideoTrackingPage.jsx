@@ -43,6 +43,7 @@ import DetectorSelector, { parseCustomClassesInput } from '../components/Detecto
 import InteractiveRoiPicker from '../components/InteractiveRoiPicker';
 import RoiInputs from '../components/RoiInputs';
 import {
+  formatAssociationMethod,
   formatObjectCountLabel,
   formatTimestamp,
   resolveLegendColorHex,
@@ -144,6 +145,7 @@ export default function VideoTrackingPage({
   const [dangerWatchlistText, setDangerWatchlistText] = useState('');
   const [dangerPriorityOnly, setDangerPriorityOnly] = useState(false);
   const [smoothDangerAlerts, setSmoothDangerAlerts] = useState(true);
+  const [associatePersonWeapon, setAssociatePersonWeapon] = useState(false);
   const [objectColorEnabled, setObjectColorEnabled] = useState(false);
   const [colorFilterList, setColorFilterList] = useState([]);
   const [customHexColors, setCustomHexColors] = useState([]);
@@ -368,6 +370,7 @@ export default function VideoTrackingPage({
     setActiveReport(null);
     setTargetRoi({ x1: '', y1: '', x2: '', y2: '' });
     setSelectionFrame(0);
+    setAssociatePersonWeapon(false);
     setCustomClassesError('');
     setError('');
   };
@@ -385,6 +388,7 @@ export default function VideoTrackingPage({
       setObjectColorEnabled(false);
       setDangerHighlightEnabled(false);
       setDangerPriorityOnly(false);
+      setAssociatePersonWeapon(false);
       setIncludeHands(false);
       setUseNms(false);
       setConfThreshold(0.25);
@@ -399,6 +403,7 @@ export default function VideoTrackingPage({
       setDangerHighlightEnabled(true);
       setDangerPriorityOnly(true);
       setSmoothDangerAlerts(true);
+      setAssociatePersonWeapon(true);
       setClassFilterText('');
       setColorFilterList([]);
       setCustomHexColors([]);
@@ -532,6 +537,7 @@ export default function VideoTrackingPage({
           danger_highlight_enabled: dangerHighlightEnabled,
           danger_priority_only: dangerHighlightEnabled ? dangerPriorityOnly : false,
           smooth_danger_alerts: dangerHighlightEnabled ? smoothDangerAlerts : false,
+          associate_person_weapon: associatePersonWeapon,
           object_color_enabled:
             objectColorEnabled || colorFilterList.length > 0 || customHexColors.length > 0,
         };
@@ -571,6 +577,7 @@ export default function VideoTrackingPage({
           danger_highlight_enabled: dangerHighlightEnabled,
           danger_priority_only: dangerHighlightEnabled ? dangerPriorityOnly : false,
           smooth_danger_alerts: dangerHighlightEnabled ? smoothDangerAlerts : false,
+          associate_person_weapon: associatePersonWeapon,
           object_color_enabled:
             objectColorEnabled || colorFilterList.length > 0 || customHexColors.length > 0,
           draw_trajectories: drawTrajectories,
@@ -1194,6 +1201,20 @@ export default function VideoTrackingPage({
                     </label>
                   </>
                 )}
+
+                <div style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={associatePersonWeapon}
+                      onChange={(e) => setAssociatePersonWeapon(e.target.checked)}
+                    />
+                    <span>Link weapons to person (possible holder)</span>
+                  </label>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)', paddingLeft: '24px' }}>
+                    Uses hand proximity (when MediaPipe hands enabled) or spatial overlap. Runs a sequential YOLO26n person pass if custom prompts exclude person (MAX_ACTIVE_MODELS=1).
+                  </span>
+                </div>
 
                 <label className="checkbox-row" style={{ gridColumn: '1 / -1' }}>
                   <input
@@ -2319,6 +2340,67 @@ export default function VideoTrackingPage({
                   </div>
                 </div>
               )}
+
+              {Array.isArray(activeReport.person_weapon_associations) &&
+                activeReport.person_weapon_associations.length > 0 && (
+                  <div className="panel" style={{ background: 'var(--bg-inset)' }}>
+                    <div className="panel-header" style={{ marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+                      <h3 className="panel-title">Person-to-Weapon Links</h3>
+                      <span className="tag mono">
+                        {activeReport.person_source === 'yolo26n_sequential_pass'
+                          ? 'YOLO26n sequential pass'
+                          : activeReport.person_source === 'primary_detector'
+                            ? 'Primary detector'
+                            : 'No person source'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '8px' }}>
+                      Links are unconfirmed proximity indicators requiring human verification.
+                    </div>
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Weapon</th>
+                            <th>Possible Holder</th>
+                            <th>Method</th>
+                            <th>Frames</th>
+                            <th>Peak Score</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {activeReport.person_weapon_associations.map((link, idx) => (
+                            <tr key={`${link.weapon_track_id ?? 'det'}-${link.person_track_id ?? link.status}-${idx}`}>
+                              <td className="mono">
+                                {link.weapon_track_id != null
+                                  ? `#${link.weapon_track_id} ${link.weapon_class}`
+                                  : link.weapon_class}
+                              </td>
+                              <td>
+                                {link.status === 'linked' && link.person_track_id != null ? (
+                                  <span className="pill pill-accent mono">P#{link.person_track_id}</span>
+                                ) : link.status === 'ambiguous' ? (
+                                  <span className="pill pill-warn">Ambiguous</span>
+                                ) : (
+                                  <span className="pill">Unassigned</span>
+                                )}
+                              </td>
+                              <td className="mono" style={{ fontSize: '12px' }}>
+                                {formatAssociationMethod(link.primary_method)}
+                              </td>
+                              <td className="mono" style={{ fontSize: '12px' }}>
+                                {link.frames_linked} (f{link.first_frame}–f{link.last_frame})
+                              </td>
+                              <td className="mono">
+                                {link.peak_score > 0 ? Number(link.peak_score).toFixed(2) : '—'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
               {activeReport.object_color_summary?.enabled && (
                 <div

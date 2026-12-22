@@ -149,6 +149,14 @@ class ThreatAlertRecord(BaseModel):
     bbox: BoundingBox
     frame_index: int | None = None
     timestamp_seconds: float | None = None
+    associated_person_track_id: int | None = None
+    associated_person_bbox: list[float] | None = None
+    association_status: Literal["linked", "ambiguous", "unassigned"] | None = None
+    association_method: Literal[
+        "hand_proximity", "spatial_overlap", "torso_proximity", "temporal_hold", "none"
+    ] | None = None
+    association_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    candidate_person_track_ids: list[int] = Field(default_factory=list)
     status: AlertStatus = "pending"
     reviewer_name: str | None = None
     review_note: str | None = None

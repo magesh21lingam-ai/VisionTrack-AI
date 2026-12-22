@@ -3,9 +3,9 @@ import { formatApiError, getHealth } from './api/client';
 import Layout from './components/Layout';
 import AlertsReportsPage from './pages/AlertsReportsPage';
 import ImageLabPage from './pages/ImageLabPage';
+import LiveMonitoringPage from './pages/LiveMonitoringPage';
 import MediaLibraryPage from './pages/MediaLibraryPage';
 import OverviewPage from './pages/OverviewPage';
-import PlaceholderPage from './pages/PlaceholderPage';
 import VideoTrackingPage from './pages/VideoTrackingPage';
 
 export default function App() {
@@ -89,12 +89,9 @@ export default function App() {
       )}
 
       {activeTab === 'live' && (
-        <PlaceholderPage
-          id="live"
-          title="Live Monitoring"
-          badge="Deferred"
-          description="Deferred — Not active in this CPU build."
-          details="Live webcam and RTSP camera stream ingestion is reserved for a later phase so the current 8 GB RAM CPU build remains focused on deterministic image and recorded-video analysis."
+        <LiveMonitoringPage
+          onRefreshHealth={refreshHealth}
+          onNavigateAlerts={() => setActiveTab('alerts-reports')}
         />
       )}
     </Layout>

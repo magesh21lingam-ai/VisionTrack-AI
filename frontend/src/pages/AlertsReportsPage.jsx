@@ -30,7 +30,7 @@ import {
   reviewThreatAlert,
   scanReportForThreats,
 } from '../api/client';
-import { formatTimestamp } from '../utils/formatters';
+import { formatAssociationMethod, formatTimestamp } from '../utils/formatters';
 
 const REPORT_TYPES = [
   '',
@@ -566,6 +566,20 @@ export default function AlertsReportsPage({ initialReportId = '' }) {
                       BBox: [{selectedAlert.bbox.x1}, {selectedAlert.bbox.y1}, {selectedAlert.bbox.x2},{' '}
                       {selectedAlert.bbox.y2}]
                     </div>
+                    {selectedAlert.association_status && (
+                      <div style={{ color: '#fcd34d' }}>
+                        {selectedAlert.association_status === 'linked' &&
+                        selectedAlert.associated_person_track_id != null
+                          ? `Possible holder: P#${selectedAlert.associated_person_track_id} (${formatAssociationMethod(selectedAlert.association_method)} · ${Number(selectedAlert.association_score ?? 0).toFixed(2)})`
+                          : selectedAlert.association_status === 'ambiguous'
+                            ? `Association: ambiguous (${
+                                (selectedAlert.candidate_person_track_ids || [])
+                                  .map((pid) => `P#${pid}`)
+                                  .join(', ') || 'multiple candidates'
+                              })`
+                            : 'Association: unassigned'}
+                      </div>
+                    )}
                     <div>Created: {formatTimestamp(selectedAlert.created_at)}</div>
                   </div>
 

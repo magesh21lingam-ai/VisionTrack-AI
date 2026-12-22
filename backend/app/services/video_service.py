@@ -22,6 +22,7 @@ from app.schemas.detection import DetectionItem, SupportedColor
 from app.schemas.media import MediaMetadata
 from app.schemas.mediapipe_tasks import FaceDetectionItem, HandDetectionItem
 from app.schemas.video import (
+    DEFAULT_DANGER_WATCHLIST,
     FrameDetectionSummary,
     VideoAnalysisRequest,
     VideoClassSummaryItem,
@@ -39,6 +40,7 @@ from app.services.detector_loader import (
     load_detector_for_request,
     resolve_detector_weights_path,
 )
+from app.services.association_service import PersonWeaponAssociator
 from app.services.mediapipe_service import (
     MediaPipeService,
     MultiFingerVideoTracker,
@@ -55,6 +57,7 @@ from app.utils.image_ops import (
     FINGER_COLORS_HEX,
     assign_frame_class_colors,
     draw_detections_overlay,
+    draw_person_weapon_links_overlay,
     estimate_box_color,
     match_custom_hex_colors,
 )
@@ -96,6 +99,8 @@ class VideoProcessOutcome:
     show_folded_labels: bool = False
     danger_priority_only: bool = False
     smooth_danger_alerts: bool = False
+    person_weapon_associations: list[dict[str, Any]] = field(default_factory=list)
+    person_source: str = "none"
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
     tracker_config: dict[str, Any] = field(default_factory=dict)
     diagnostics: str | None = None
@@ -251,6 +256,229 @@ def select_video_writer(
             target_path.unlink(missing_ok=True)
 
     raise VisionTrackError("Unable to initialize any supported video encoder.")
+
+
+def primary_detector_outputs_person(
+    detector_model: str,
+    custom_classes: Sequence[str] | None,
+) -> bool:
+    """Return True when the active primary detector already emits COCO `person` detections."""
+    if detector_model in {"yolo26n", "yoloe26s_pf"}:
+        return True
+    if detector_model == "yoloe26s" and custom_classes:
+        return any(str(cls_name).strip().lower() == "person" for cls_name in custom_classes)
+    return False
+
+
+def _create_default_person_bytetracker(person_conf: float, track_buffer: int) -> Any:
+    """Create a fresh CPU ByteTrack instance for sequential person-only tracking."""
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.utils import IterableSimpleNamespace
+
+    params = {
+        "tracker_type": "bytetrack",
+        "track_high_thresh": round(min(0.25, float(person_conf)), 4),
+        "track_low_thresh": round(min(0.10, float(person_conf)), 4),
+        "new_track_thresh": round(min(0.25, float(person_conf)), 4),
+        "track_buffer": int(track_buffer),
+        "match_thresh": 0.8,
+        "fuse_score": True,
+    }
+    return BYTETracker(IterableSimpleNamespace(**params))
+
+
+class _PersonTrackerInput:
+    """Lightweight detection container for feeding person detections into BYTETracker."""
+
+    def __init__(self, xyxy: Any, xywh: Any, conf: Any, cls: Any) -> None:
+        self.xyxy = xyxy
+        self.xywh = xywh
+        self.conf = conf
+        self.cls = cls
+
+    @classmethod
+    def from_detections(cls, detections: Sequence[DetectionItem]) -> _PersonTrackerInput:
+        import numpy as np
+
+        if not detections:
+            return cls(
+                xyxy=np.zeros((0, 4), dtype=np.float32),
+                xywh=np.zeros((0, 4), dtype=np.float32),
+                conf=np.zeros((0,), dtype=np.float32),
+                cls=np.zeros((0,), dtype=np.float32),
+            )
+        xyxy = np.asarray(
+            [[d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2] for d in detections],
+            dtype=np.float32,
+        )
+        cx = (xyxy[:, 0] + xyxy[:, 2]) * 0.5
+        cy = (xyxy[:, 1] + xyxy[:, 3]) * 0.5
+        w = np.maximum(0.0, xyxy[:, 2] - xyxy[:, 0])
+        h = np.maximum(0.0, xyxy[:, 3] - xyxy[:, 1])
+        xywh = np.stack([cx, cy, w, h], axis=1).astype(np.float32)
+        conf_arr = np.asarray([d.confidence for d in detections], dtype=np.float32)
+        cls_arr = np.asarray([d.class_id for d in detections], dtype=np.float32)
+        return cls(xyxy=xyxy, xywh=xywh, conf=conf_arr, cls=cls_arr)
+
+    def __len__(self) -> int:
+        return int(self.xyxy.shape[0])
+
+    def __getitem__(self, mask: Any) -> _PersonTrackerInput:
+        return _PersonTrackerInput(
+            xyxy=self.xyxy[mask],
+            xywh=self.xywh[mask],
+            conf=self.conf[mask],
+            cls=self.cls[mask],
+        )
+
+
+def _extract_person_tracks_array(tracks_array: Any) -> list[dict[str, Any]]:
+    if tracks_array is None or len(tracks_array) == 0:
+        return []
+    persons: list[dict[str, Any]] = []
+    for row in tracks_array:
+        persons.append(
+            {
+                "track_id": int(row[4]),
+                "confidence": round(min(1.0, max(0.0, float(row[5]))), 4),
+                "bbox": [
+                    round(float(row[0]), 2),
+                    round(float(row[1]), 2),
+                    round(float(row[2]), 2),
+                    round(float(row[3]), 2),
+                ],
+            }
+        )
+    return persons
+
+
+def run_video_person_track_pass(
+    *,
+    settings: Settings,
+    model_manager: ModelManager,
+    input_path: Path,
+    sampled_frame_indices: set[int],
+    target_size: tuple[int, int],
+    max_frames: int | None,
+    person_conf: float,
+    imgsz: int,
+    use_nms: bool,
+    track_buffer: int = 45,
+    tracker_factory: Callable[[float], Any] | None = None,
+    cancel_event: threading.Event,
+    pause_event: threading.Event | None = None,
+    progress_callback: Callable[..., None] | None = None,
+    progress_range: tuple[float, float] = (33.3, 66.6),
+    total_frames_target: int | None = None,
+) -> tuple[dict[int, list[dict[str, Any]]], float, bool]:
+    """Sequential `YOLO26n` COCO person-only (`classes=[0]`) + ByteTrack pass under MAX_ACTIVE_MODELS=1."""
+    import cv2
+
+    if not sampled_frame_indices:
+        return {}, 0.0, False
+
+    pass_start = time.perf_counter()
+    persons_by_frame: dict[int, list[dict[str, Any]]] = {}
+    cancelled = False
+    max_sampled_idx = max(sampled_frame_indices)
+    cap: Any = None
+    nms_arg = None if use_nms else False
+
+    # Enforce strict MAX_ACTIVE_MODELS=1 eviction BEFORE loading YOLO26n.
+    model_manager.unload_all()
+    model_key, _weights = detector_model_key_and_filename(settings, "yolo26n")
+
+    try:
+        cap = cv2.VideoCapture(str(input_path))
+        if not cap.isOpened():
+            raise BadRequestError("Unable to re-open video stream for sequential person pass.")
+
+        inference_lock = model_manager.get_inference_lock(model_key)
+        with inference_lock:
+            model, _key, _filename = load_detector_for_request(
+                settings,
+                model_manager,
+                "yolo26n",
+                None,
+            )
+            tracker = (
+                tracker_factory(person_conf)
+                if tracker_factory is not None
+                else _create_default_person_bytetracker(person_conf, track_buffer)
+            )
+            frame_index = 0
+            frames_read = 0
+            while True:
+                while pause_event is not None and not pause_event.is_set():
+                    if cancel_event.is_set():
+                        cancelled = True
+                        break
+                    pause_event.wait(timeout=0.05)
+
+                if cancel_event.is_set() or cancelled:
+                    cancelled = True
+                    break
+                if frame_index > max_sampled_idx:
+                    break
+                if max_frames is not None and frames_read >= max_frames:
+                    break
+
+                ok, current_frame = cap.read()
+                if not ok or current_frame is None:
+                    break
+
+                if frame_index in sampled_frame_indices:
+                    cur_h, cur_w = int(current_frame.shape[0]), int(current_frame.shape[1])
+                    if (cur_w, cur_h) != target_size:
+                        working_frame = cv2.resize(
+                            current_frame, target_size, interpolation=cv2.INTER_AREA
+                        )
+                    else:
+                        working_frame = current_frame
+
+                    results = model.predict(
+                        source=working_frame,
+                        conf=person_conf,
+                        imgsz=imgsz,
+                        classes=[0],
+                        device=settings.inference_device,
+                        nms=nms_arg,
+                        verbose=False,
+                    )
+                    if not results:
+                        raise VisionTrackError("YOLO26n person pass produced no inference result.")
+
+                    raw_dets, _counts = extract_detections_from_result(
+                        results[0], source="yolo26n"
+                    )
+                    person_dets = [
+                        d
+                        for d in raw_dets
+                        if d.class_id == 0 or d.class_name.strip().lower() == "person"
+                    ]
+                    tracks_arr = tracker.update(
+                        _PersonTrackerInput.from_detections(person_dets),
+                        working_frame,
+                    )
+                    persons_by_frame[frame_index] = _extract_person_tracks_array(tracks_arr)
+
+                frames_read += 1
+                if progress_callback is not None and total_frames_target and total_frames_target > 0:
+                    start_pct, end_pct = progress_range
+                    pct = min(
+                        end_pct,
+                        round(start_pct + (frames_read / total_frames_target) * (end_pct - start_pct), 2),
+                    )
+                    progress_callback(progress_pct=pct)
+
+                frame_index += 1
+    finally:
+        if cap is not None:
+            cap.release()
+        model_manager.unload_all()
+
+    pass_ms = round((time.perf_counter() - pass_start) * 1000.0, 2)
+    return persons_by_frame, pass_ms, cancelled
 
 
 def detector_source_label(detector_model: str) -> str:
@@ -513,6 +741,14 @@ def apply_danger_watchlist_to_items(
         )
         det_color = det_custom or getattr(item, "color", None)
         color_tag = f" · {det_color}" if det_color else ""
+        assoc_status = getattr(item, "association_status", None)
+        assoc_pid = getattr(item, "associated_person_track_id", None)
+        if assoc_status == "linked" and assoc_pid is not None:
+            assoc_tag = f" · P#{assoc_pid}"
+        elif assoc_status in {"ambiguous", "unassigned"}:
+            assoc_tag = " · ?"
+        else:
+            assoc_tag = ""
 
         if active_danger and is_danger_watchlist_item(
             item,
@@ -522,9 +758,9 @@ def apply_danger_watchlist_to_items(
         ):
             hit_count += 1
             if include_track_id and track_id is not None:
-                label = f"POTENTIAL DANGER: #{track_id} {cls_name}{color_tag} {conf_val * 100:.1f}%"
+                label = f"POTENTIAL DANGER: #{track_id} {cls_name}{color_tag} {conf_val * 100:.1f}%{assoc_tag}"
             else:
-                label = f"POTENTIAL DANGER: {cls_name}{color_tag} {conf_val * 100:.1f}%"
+                label = f"POTENTIAL DANGER: {cls_name}{color_tag} {conf_val * 100:.1f}%{assoc_tag}"
             prepared.append(
                 SimpleNamespace(
                     class_name=cls_name,
@@ -536,11 +772,11 @@ def apply_danger_watchlist_to_items(
                     is_danger_hit=True,
                 )
             )
-        elif det_color:
+        elif det_color or assoc_tag:
             if include_track_id and track_id is not None:
-                label = f"#{track_id} {cls_name}{color_tag} {conf_val * 100:.1f}%"
+                label = f"#{track_id} {cls_name}{color_tag} {conf_val * 100:.1f}%{assoc_tag}"
             else:
-                label = f"{cls_name}{color_tag} {conf_val * 100:.1f}%"
+                label = f"{cls_name}{color_tag} {conf_val * 100:.1f}%{assoc_tag}"
             prepared.append(
                 SimpleNamespace(
                     class_name=cls_name,
@@ -722,6 +958,12 @@ class VideoService:
 
         self._settings.ensure_directories()
         resolve_detector_weights_path(self._settings, request.detector_model)
+        primary_supports_person = primary_detector_outputs_person(
+            request.detector_model, request.custom_classes
+        )
+        needs_person_pass = bool(request.associate_person_weapon and not primary_supports_person)
+        if needs_person_pass:
+            resolve_detector_weights_path(self._settings, "yolo26n")
         if request.include_faces:
             self._mediapipe._resolve_model_path(self._settings.mediapipe_face_model)
         if request.include_hands:
@@ -794,13 +1036,20 @@ class VideoService:
         class_counts_total: dict[str, int] = {}
         per_frame_summaries: list[FrameDetectionSummary] = []
         sampled_results: dict[int, tuple[list[DetectionItem], list[DetectionItem]]] = {}
+        person_tracks_by_frame: dict[int, list[dict[str, Any]]] = {}
+        sampled_frame_order: list[int] = []
         per_frame_primary_lists: list[list[DetectionItem]] = []
         per_frame_low_conf_lists: list[list[DetectionItem]] = []
         seen_classes: set[str] = set()
         cancelled = False
         pass1_frames = 0
         deduped_overlap_count = 0
-        total_passes = 2 + (1 if request.include_faces else 0) + (1 if request.include_hands else 0)
+        total_passes = (
+            2
+            + (1 if needs_person_pass else 0)
+            + (1 if request.include_faces else 0)
+            + (1 if request.include_hands else 0)
+        )
         pass_slice = 100.0 / total_passes
         stage_timings_ms: dict[str, float] = {}
         start_time = time.perf_counter()
@@ -843,6 +1092,11 @@ class VideoService:
                 item.strip().lower() for item in request.danger_watchlist if item.strip()
             )
             color_filter_set = frozenset(c.strip().lower() for c in request.color_filter if c.strip())
+            primary_person_tracker = (
+                _create_default_person_bytetracker(conf, 45)
+                if (request.associate_person_weapon and primary_supports_person)
+                else None
+            )
 
             while current_frame is not None:
                 if cancel_event.is_set():
@@ -903,6 +1157,16 @@ class VideoService:
                         )
                         deduped_overlap_count += pri_dedup + low_dedup
 
+                    if primary_person_tracker is not None:
+                        person_dets = [
+                            d for d in primary_dets if d.class_name.strip().lower() == "person"
+                        ]
+                        p_arr = primary_person_tracker.update(
+                            _PersonTrackerInput.from_detections(person_dets),
+                            working_frame,
+                        )
+                        person_tracks_by_frame[frame_index] = _extract_person_tracks_array(p_arr)
+
                     primary_dets = enrich_and_filter_items_by_color(
                         primary_dets,
                         working_frame,
@@ -924,6 +1188,7 @@ class VideoService:
                         seen_classes.add(item.class_name)
 
                     sampled_results[frame_index] = (primary_dets, low_conf_dets)
+                    sampled_frame_order.append(frame_index)
                     per_frame_primary_lists.append(primary_dets)
                     per_frame_low_conf_lists.append(low_conf_dets)
 
@@ -1009,12 +1274,54 @@ class VideoService:
         hand_peak_per_frame = 0
         hand_frames_present = 0
         hand_zero_frames = 0
+        next_pass_idx = 1
+        sampled_indices = set(sampled_results.keys())
+
+        if needs_person_pass:
+            self._model_manager.unload_all()
+            person_conf = max(0.05, min(0.95, self._settings.yolo_confidence_threshold))
+            (
+                person_tracks_by_frame,
+                person_pass_ms,
+                cancelled,
+            ) = run_video_person_track_pass(
+                settings=self._settings,
+                model_manager=self._model_manager,
+                input_path=input_path,
+                sampled_frame_indices=sampled_indices,
+                target_size=target_size,
+                max_frames=request.max_frames,
+                person_conf=person_conf,
+                imgsz=imgsz,
+                use_nms=request.use_nms,
+                track_buffer=45,
+                cancel_event=cancel_event,
+                progress_callback=progress_callback,
+                progress_range=(pass_slice * next_pass_idx, pass_slice * (next_pass_idx + 1)),
+                total_frames_target=total_frames_target,
+            )
+            stage_timings_ms["person_pass_ms"] = person_pass_ms
+            next_pass_idx += 1
+            if cancelled:
+                elapsed_cancel = round(max(time.perf_counter() - start_time, 0.001), 3)
+                return VideoProcessOutcome(
+                    status="cancelled",
+                    report_id=None,
+                    processed_frames=pass1_frames,
+                    sampled_frames=sampled_frames,
+                    total_frames=total_frames_target,
+                    progress_pct=0.0,
+                    fps_effective=round(pass1_frames / elapsed_cancel, 3) if pass1_frames > 0 else None,
+                    elapsed_seconds=elapsed_cancel,
+                    codec_used=None,
+                    backend_used=None,
+                    output_url=None,
+                    playback_warning=None,
+                )
 
         if request.include_faces or request.include_hands:
-            # Evict primary detector (MAX_ACTIVE_MODELS=1) before loading MediaPipe tasks.
+            # Evict primary/person detector (MAX_ACTIVE_MODELS=1) before loading MediaPipe tasks.
             self._model_manager.unload_all()
-            sampled_indices = set(sampled_results.keys())
-            next_pass_idx = 1
 
             if request.include_faces:
                 (
@@ -1105,6 +1412,67 @@ class VideoService:
                         playback_warning=None,
                     )
 
+        # Optional pure geometry/temporal Person-to-Weapon association across sampled frames
+        person_weapon_associations: list[dict[str, Any]] = []
+        person_source = "none"
+        links_by_frame: dict[int, list[dict[str, Any]]] = {}
+        if request.associate_person_weapon:
+            person_source = (
+                "primary_detector" if primary_supports_person else "yolo26n_sequential_pass"
+            )
+            assoc_watchlist = (
+                danger_watchlist_set
+                if danger_watchlist_set
+                else frozenset(DEFAULT_DANGER_WATCHLIST)
+            )
+            associator = PersonWeaponAssociator(
+                min_association_score=request.association_min_score,
+            )
+            for step_idx, f_idx in enumerate(sampled_frame_order):
+                pri_items, low_items = sampled_results[f_idx]
+                weapon_pairs: list[tuple[int, DetectionItem]] = [
+                    (det_idx, item)
+                    for det_idx, item in enumerate(pri_items)
+                    if is_danger_watchlist_item(
+                        item,
+                        watchlist_set=assoc_watchlist,
+                        min_conf=danger_min_conf,
+                    )
+                ]
+                decisions = associator.update_frame(
+                    frame_index=f_idx,
+                    weapons=[item for _, item in weapon_pairs],
+                    persons=person_tracks_by_frame.get(f_idx, []),
+                    hands=hands_by_frame.get(f_idx, []),
+                    frame_w=target_size[0],
+                    frame_h=target_size[1],
+                )
+                updated_pri = list(pri_items)
+                frame_links: list[dict[str, Any]] = []
+                for (det_idx, det_item), dec in zip(weapon_pairs, decisions, strict=True):
+                    updated_pri[det_idx] = det_item.model_copy(update=dec.to_metadata_dict())
+                    if (
+                        dec.association_status == "linked"
+                        and dec.associated_person_bbox is not None
+                    ):
+                        frame_links.append(
+                            {
+                                "weapon_bbox": dec.weapon_bbox,
+                                "person_bbox": dec.associated_person_bbox,
+                                "person_track_id": dec.associated_person_track_id,
+                                "hand_anchor": dec.hand_anchor,
+                                "association_method": dec.association_method,
+                            }
+                        )
+                sampled_results[f_idx] = (updated_pri, low_items)
+                per_frame_primary_lists[step_idx] = updated_pri
+                per_frame_summaries[step_idx] = per_frame_summaries[step_idx].model_copy(
+                    update={"detections": updated_pri}
+                )
+                links_by_frame[f_idx] = frame_links
+
+            person_weapon_associations = associator.build_summary()
+
         # Compute deterministic video-wide FNV-1a colors across all unique classes in the clip.
         class_colors = assign_frame_class_colors(seen_classes)
         for finger_name in request.selected_fingers:
@@ -1157,6 +1525,7 @@ class VideoService:
             last_low_conf: list[DetectionItem] = []
             last_faces: list[FaceDetectionItem] = []
             last_hands: list[HandDetectionItem] = []
+            last_links: list[dict[str, Any]] = []
             finger_tracker = (
                 MultiFingerVideoTracker(
                     selected_fingers=request.selected_fingers,
@@ -1193,6 +1562,7 @@ class VideoService:
                     last_primary, last_low_conf = sampled_results[frame_index]
                     last_faces = faces_by_frame.get(frame_index, [])
                     last_hands = hands_by_frame.get(frame_index, [])
+                    last_links = links_by_frame.get(frame_index, [])
                     if finger_tracker is not None:
                         finger_tracker.update_analyzed_frame(
                             last_hands,
@@ -1260,9 +1630,15 @@ class VideoService:
                     force_banner=hold_banner_this_step,
                 )
 
+                frame_with_links = (
+                    draw_person_weapon_links_overlay(frame_with_skeleton, last_links)
+                    if last_links
+                    else frame_with_skeleton
+                )
+
                 draw_kwargs = {"danger_banner": danger_banner} if danger_banner else {}
                 annotated_frame = draw_detections_overlay(
-                    frame_with_skeleton,
+                    frame_with_links,
                     [*primary_overlays, *people_overlays],
                     low_conf_detections=([] if priority_active else last_low_conf),
                     include_low_conf=(False if priority_active else request.include_low_conf),
@@ -1460,6 +1836,12 @@ class VideoService:
             "people_summary": people_summary.model_dump(),
             "danger_summary": danger_summary.model_dump(),
             "object_color_summary": object_color_summary.model_dump(),
+            "associate_person_weapon": request.associate_person_weapon,
+            "association_min_score": (
+                request.association_min_score if request.associate_person_weapon else None
+            ),
+            "person_source": person_source,
+            "person_weapon_associations": person_weapon_associations,
             "stage_timings_ms": stage_timings_ms,
             "codec_used": codec_used,
             "backend_used": backend_used,
@@ -1514,5 +1896,7 @@ class VideoService:
             show_folded_labels=request.show_folded_labels,
             danger_priority_only=priority_mode,
             smooth_danger_alerts=request.smooth_danger_alerts,
+            person_weapon_associations=person_weapon_associations,
+            person_source=person_source,
             stage_timings_ms=stage_timings_ms,
         )

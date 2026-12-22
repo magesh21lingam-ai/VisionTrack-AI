@@ -112,6 +112,34 @@ class DetectionItem(BaseModel):
         le=1.0,
         description="Fraction of inner-crop pixels matching `custom_color_hex` in [0.0, 1.0].",
     )
+    associated_person_track_id: int | None = Field(
+        default=None,
+        description="Linked person track ID (`P#id`) when person-weapon association is enabled.",
+    )
+    associated_person_bbox: list[float] | None = Field(
+        default=None,
+        description="Linked person bounding box `[x1, y1, x2, y2]` when linked.",
+    )
+    association_status: Literal["linked", "ambiguous", "unassigned"] | None = Field(
+        default=None,
+        description="Association link status (`linked`, `ambiguous`, or `unassigned`).",
+    )
+    association_method: Literal[
+        "hand_proximity", "spatial_overlap", "torso_proximity", "temporal_hold", "none"
+    ] | None = Field(
+        default=None,
+        description="Geometry or temporal method used for person-weapon association.",
+    )
+    association_score: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Normalized association score in [0.0, 1.0].",
+    )
+    candidate_person_track_ids: list[int] = Field(
+        default_factory=list,
+        description="Candidate person track IDs considered on this frame.",
+    )
 
 
 class ImageAnalysisRequest(BaseModel):

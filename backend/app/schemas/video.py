@@ -320,6 +320,16 @@ class VideoAnalysisRequest(BaseModel):
         le=0.90,
         description="Minimum inner-crop pixel fraction required to match a custom hex colour.",
     )
+    associate_person_weapon: bool = Field(
+        default=False,
+        description="When True, associate flagged weapon/danger detections to likely owning person tracks.",
+    )
+    association_min_score: float = Field(
+        default=0.25,
+        ge=0.05,
+        le=0.95,
+        description="Minimum score in [0.05, 0.95] required to link a weapon to a person track.",
+    )
 
     @field_validator("custom_hex_colors", mode="before")
     @classmethod
@@ -482,6 +492,8 @@ class VideoJobResponse(BaseModel):
     show_folded_labels: bool = False
     danger_priority_only: bool = False
     smooth_danger_alerts: bool = False
+    person_weapon_associations: list[dict[str, Any]] = Field(default_factory=list)
+    person_source: Literal["primary_detector", "yolo26n_sequential_pass", "none"] = "none"
     stage_timings_ms: dict[str, float] = Field(default_factory=dict)
     tracker_config: dict[str, Any] = Field(default_factory=dict)
     diagnostics: str | None = None

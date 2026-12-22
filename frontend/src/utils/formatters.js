@@ -91,3 +91,8 @@ export function formatObjectCountLabel(name, count) {
   }
   return `${count} ${raw}s`;
 }
+
+export function formatAssociationMethod(method) {
+  if (!method) return '—';
+  return String(method).replace(/_/g, ' ');
+}

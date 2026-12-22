@@ -166,6 +166,157 @@ def rect_intersection_area(
     return (ix2 - ix1) * (iy2 - iy1)
 
 
+def extract_xyxy(bbox: Any) -> tuple[float, float, float, float]:
+    """Normalize a BoundingBox, mapping, or 4-element sequence into ordered `(x1, y1, x2, y2)` floats."""
+    if hasattr(bbox, "x1"):
+        raw_x1, raw_y1, raw_x2, raw_y2 = bbox.x1, bbox.y1, bbox.x2, bbox.y2
+    elif isinstance(bbox, dict):
+        raw_x1, raw_y1, raw_x2, raw_y2 = bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"]
+    else:
+        raw_x1, raw_y1, raw_x2, raw_y2 = bbox[0], bbox[1], bbox[2], bbox[3]
+    x1, x2 = float(raw_x1), float(raw_x2)
+    y1, y2 = float(raw_y1), float(raw_y2)
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    return x1, y1, x2, y2
+
+
+def box_intersection_area_xyxy(
+    box_a: tuple[float, float, float, float],
+    box_b: tuple[float, float, float, float],
+) -> float:
+    """Compute continuous intersection area between two `(x1, y1, x2, y2)` float boxes."""
+    ix1 = max(box_a[0], box_b[0])
+    iy1 = max(box_a[1], box_b[1])
+    ix2 = min(box_a[2], box_b[2])
+    iy2 = min(box_a[3], box_b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def point_to_box_distance_xyxy(
+    px: float,
+    py: float,
+    box: tuple[float, float, float, float],
+) -> float:
+    """Compute Euclidean distance from `(px, py)` to the closest point inside/on `box`."""
+    dx = max(box[0] - px, 0.0, px - box[2])
+    dy = max(box[1] - py, 0.0, py - box[3])
+    return math.hypot(dx, dy)
+
+
+def box_to_box_distance_xyxy(
+    box_a: tuple[float, float, float, float],
+    box_b: tuple[float, float, float, float],
+) -> float:
+    """Compute minimum Euclidean distance between two axis-aligned `(x1, y1, x2, y2)` boxes."""
+    dx = max(0.0, box_a[0] - box_b[2], box_b[0] - box_a[2])
+    dy = max(0.0, box_a[1] - box_b[3], box_b[1] - box_a[3])
+    return math.hypot(dx, dy)
+
+
+def draw_person_weapon_links_overlay(
+    frame_bgr: np.ndarray,
+    links: Sequence[Any],
+) -> np.ndarray:
+    """Draw subtle dashed linked-person highlights and weapon-to-holder connector lines."""
+    import cv2
+
+    if not links:
+        return frame_bgr
+
+    img_h, img_w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    if img_h < 2 or img_w < 2:
+        return frame_bgr
+
+    annotated = frame_bgr.copy()
+    long_side = max(img_h, img_w)
+    person_thickness = max(1, min(2, round(long_side / 540)))
+    line_thickness = max(1, min(2, round(long_side / 600)))
+    font_scale = max(0.38, min(0.65, long_side / 1650.0))
+    dash_len = max(6, round(long_side / 100))
+    gap_len = max(5, round(long_side / 130))
+    highlight_bgr = (36, 190, 245)  # Warm amber for unconfirmed holder indicator
+    connector_bgr = (0, 212, 255)   # Crisp gold connector line
+
+    drawn_persons: set[int | tuple[int, int, int, int]] = set()
+
+    for link in links:
+        if isinstance(link, dict):
+            w_bbox_raw = link.get("weapon_bbox")
+            p_bbox_raw = link.get("person_bbox")
+            person_tid = link.get("person_track_id")
+            hand_anchor = link.get("hand_anchor")
+        else:
+            w_bbox_raw = getattr(link, "weapon_bbox", None)
+            p_bbox_raw = getattr(link, "person_bbox", None)
+            person_tid = getattr(link, "person_track_id", None)
+            hand_anchor = getattr(link, "hand_anchor", None)
+
+        if w_bbox_raw is None or p_bbox_raw is None:
+            continue
+
+        wx1, wy1, wx2, wy2 = extract_xyxy(w_bbox_raw)
+        px1, py1, px2, py2 = extract_xyxy(p_bbox_raw)
+        c_px1 = max(0, min(img_w - 1, int(round(px1))))
+        c_py1 = max(0, min(img_h - 1, int(round(py1))))
+        c_px2 = max(0, min(img_w - 1, int(round(px2))))
+        c_py2 = max(0, min(img_h - 1, int(round(py2))))
+
+        person_key: int | tuple[int, int, int, int] = (
+            int(person_tid) if person_tid is not None else (c_px1, c_py1, c_px2, c_py2)
+        )
+        if person_key not in drawn_persons:
+            drawn_persons.add(person_key)
+            _draw_dashed_rectangle(
+                annotated,
+                (c_px1, c_py1),
+                (c_px2, c_py2),
+                highlight_bgr,
+                person_thickness,
+                dash_len=dash_len,
+                gap_len=gap_len,
+            )
+            tag_label = f"Possible holder P#{person_tid}" if person_tid is not None else "Possible holder"
+            (tw, th), base = cv2.getTextSize(tag_label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
+            pad_px = 4
+            pad_py = 3
+            pill_w = min(img_w, tw + 2 * pad_px)
+            pill_h = min(img_h, th + base + 2 * pad_py)
+            tx1 = max(0, min(img_w - pill_w, c_px1))
+            ty1 = max(0, min(img_h - pill_h, c_py1 - pill_h if c_py1 >= pill_h else c_py1))
+            cv2.rectangle(annotated, (tx1, ty1), (tx1 + pill_w, ty1 + pill_h), (28, 36, 48), thickness=-1)
+            cv2.rectangle(annotated, (tx1, ty1), (tx1 + pill_w, ty1 + pill_h), highlight_bgr, thickness=1)
+            cv2.putText(
+                annotated,
+                tag_label,
+                (min(img_w - 1, tx1 + pad_px), min(img_h - 1, ty1 + pad_py + th)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (245, 224, 150),
+                1,
+                cv2.LINE_AA,
+            )
+
+        wcx = max(0, min(img_w - 1, int(round((wx1 + wx2) * 0.5))))
+        wcy = max(0, min(img_h - 1, int(round((wy1 + wy2) * 0.5))))
+        if hand_anchor is not None:
+            ax = max(0, min(img_w - 1, int(round(float(hand_anchor[0])))))
+            ay = max(0, min(img_h - 1, int(round(float(hand_anchor[1])))))
+        else:
+            ax = max(0, min(img_w - 1, int(round((px1 + px2) * 0.5))))
+            ay = max(0, min(img_h - 1, int(round(py1 + 0.35 * max(0.0, py2 - py1)))))
+
+        cv2.line(annotated, (wcx, wcy), (ax, ay), connector_bgr, line_thickness, cv2.LINE_AA)
+        cv2.circle(annotated, (wcx, wcy), max(2, line_thickness + 1), (0, 0, 230), -1, cv2.LINE_AA)
+        cv2.circle(annotated, (ax, ay), max(2, line_thickness + 1), connector_bgr, -1, cv2.LINE_AA)
+
+    return annotated
+
+
 def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
     return rect_intersection_area(a, b) > 0
 

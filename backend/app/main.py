@@ -15,6 +15,7 @@ from app.api.routes.files import router as files_router
 from app.api.routes.health import router as health_router
 from app.api.routes.image import router as image_router
 from app.api.routes.jobs import router as jobs_router
+from app.api.routes.live import router as live_router
 from app.api.routes.media import router as media_router
 from app.api.routes.mediapipe_routes import router as mediapipe_router
 from app.api.routes.reports import router as reports_router
@@ -102,6 +103,7 @@ def create_app() -> FastAPI:
     application.include_router(threats_router, prefix="/api/v1")
     application.include_router(enhancement_router, prefix="/api/v1")
     application.include_router(mediapipe_router, prefix="/api/v1")
+    application.include_router(live_router, prefix="/api/v1")
 
     return application
 

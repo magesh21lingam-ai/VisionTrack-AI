@@ -236,3 +236,29 @@ export async function requestEnhancement(payload) {
   const { data } = await api.post('/enhancement/enhance', payload);
   return data;
 }
+
+export async function getLiveStatus() {
+  const { data } = await api.get('/live/status');
+  return data;
+}
+
+export async function processLiveFrame(formData, { signal } = {}) {
+  const { data } = await api.post('/live/frame', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    signal,
+    timeout: 45000,
+  });
+  return data;
+}
+
+export async function stopLiveMonitoring() {
+  const { data } = await api.post('/live/stop');
+  return data;
+}
+
+export async function createLiveSnapshotAlert(formData) {
+  const { data } = await api.post('/live/snapshot-alert', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+  return data;
+}

@@ -18,7 +18,7 @@ export const NAV_ITEMS = [
   { id: 'image-lab', label: 'Image Lab', icon: ScanSearch },
   { id: 'video-tracking', label: 'Video & Tracking', icon: Film },
   { id: 'alerts-reports', label: 'Alerts & Reports', icon: Shield },
-  { id: 'live', label: 'Live Monitoring', icon: Radio, badge: 'Deferred' },
+  { id: 'live', label: 'Live Monitoring', icon: Radio, badge: 'Browser Cam' },
 ];
 
 export default function Layout({

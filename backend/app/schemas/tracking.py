@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -223,6 +223,16 @@ class VideoTrackingRequest(BaseModel):
         le=0.90,
         description="Minimum inner-crop pixel fraction required to match a custom hex colour.",
     )
+    associate_person_weapon: bool = Field(
+        default=False,
+        description="When True, associate flagged weapon/danger detections to likely owning person tracks.",
+    )
+    association_min_score: float = Field(
+        default=0.25,
+        ge=0.05,
+        le=0.95,
+        description="Minimum score in [0.05, 0.95] required to link a weapon to a person track.",
+    )
 
     @field_validator("custom_hex_colors", mode="before")
     @classmethod
@@ -286,6 +296,14 @@ class TrackedObjectItem(BaseModel):
     custom_color_hex: str | None = None
     custom_color_label: str | None = None
     custom_color_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    associated_person_track_id: int | None = None
+    associated_person_bbox: list[float] | None = None
+    association_status: Literal["linked", "ambiguous", "unassigned"] | None = None
+    association_method: Literal[
+        "hand_proximity", "spatial_overlap", "torso_proximity", "temporal_hold", "none"
+    ] | None = None
+    association_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    candidate_person_track_ids: list[int] = Field(default_factory=list)
 
 
 class TrajectoryPoint(BaseModel):
