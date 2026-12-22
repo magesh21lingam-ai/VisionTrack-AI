@@ -1,0 +1,6 @@
+Video: WhatsApp Video 2026-12-22 at 12.40.12 PM.mp4 (182.12s @ 25.00 FPS, 4553 frames written)
+Anchor: frame 3875 (t=155.00s, conf=0.416)
+Sampled frames (1519): YOLOE=58, CV_FALLBACK=1398, CV_REACQ=6, LOST=57 (96.2% tracked)
+Interpolated short-gap frames: 2889
+LOST segments: [{'start_s': 4.8, 'end_s': 5.76}, {'start_s': 6.0, 'end_s': 6.0}, {'start_s': 6.24, 'end_s': 6.24}, {'start_s': 6.48, 'end_s': 6.84}, {'start_s': 7.2, 'end_s': 7.2}, {'start_s': 7.92, 'end_s': 8.16}, {'start_s': 8.4, 'end_s': 8.52}, {'start_s': 10.8, 'end_s': 10.8}, {'start_s': 11.04, 'end_s': 11.04}, {'start_s': 27.84, 'end_s': 29.4}, {'start_s': 72.84, 'end_s': 73.44}, {'start_s': 73.68, 'end_s': 74.04}, {'start_s': 74.76, 'end_s': 75.0}, {'start_s': 115.2, 'end_s': 115.68}, {'start_s': 174.0, 'end_s': 174.12}]
+Total wall time: 185.6s -> storage\tire_tracking_v2\tracked_tire_v2.mp4

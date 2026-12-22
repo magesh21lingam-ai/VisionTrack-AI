@@ -101,6 +101,7 @@ class VideoProcessOutcome:
     smooth_danger_alerts: bool = False
     person_weapon_associations: list[dict[str, Any]] = field(default_factory=list)
     person_source: str = "none"
+    hybrid_tracking: dict[str, Any] | None = None
     stage_timings_ms: dict[str, float] = field(default_factory=dict)
     tracker_config: dict[str, Any] = field(default_factory=dict)
     diagnostics: str | None = None

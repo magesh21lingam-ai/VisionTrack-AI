@@ -146,6 +146,14 @@ export default function VideoTrackingPage({
   const [dangerPriorityOnly, setDangerPriorityOnly] = useState(false);
   const [smoothDangerAlerts, setSmoothDangerAlerts] = useState(true);
   const [associatePersonWeapon, setAssociatePersonWeapon] = useState(false);
+  const [hybridContrastMode, setHybridContrastMode] = useState(false);
+  const [hybridLocalDelta, setHybridLocalDelta] = useState(20);
+  const [hybridMinContrast, setHybridMinContrast] = useState(28);
+  const [hybridReacqContrast, setHybridReacqContrast] = useState(38);
+  const [hybridYoloeEvery, setHybridYoloeEvery] = useState(3);
+  const [hybridReacqMinArea, setHybridReacqMinArea] = useState(28);
+  const [hybridSeedSec, setHybridSeedSec] = useState('');
+  const [hybridSeedBoxText, setHybridSeedBoxText] = useState('');
   const [objectColorEnabled, setObjectColorEnabled] = useState(false);
   const [colorFilterList, setColorFilterList] = useState([]);
   const [customHexColors, setCustomHexColors] = useState([]);
@@ -371,6 +379,9 @@ export default function VideoTrackingPage({
     setTargetRoi({ x1: '', y1: '', x2: '', y2: '' });
     setSelectionFrame(0);
     setAssociatePersonWeapon(false);
+    setHybridContrastMode(false);
+    setHybridSeedSec('');
+    setHybridSeedBoxText('');
     setCustomClassesError('');
     setError('');
   };
@@ -389,6 +400,9 @@ export default function VideoTrackingPage({
       setDangerHighlightEnabled(false);
       setDangerPriorityOnly(false);
       setAssociatePersonWeapon(false);
+      setHybridContrastMode(false);
+      setHybridSeedSec('');
+      setHybridSeedBoxText('');
       setIncludeHands(false);
       setUseNms(false);
       setConfThreshold(0.25);
@@ -497,11 +511,35 @@ export default function VideoTrackingPage({
     setCustomClassesError('');
     if (
       (mode === 'video_detection' || mode === 'video_tracking') &&
+      !hybridContrastMode &&
       includeLowConf &&
       Number(lowConfThreshold) >= Number(confThreshold)
     ) {
       setError('Low-Conf Floor must be strictly lower than Confidence.');
       return;
+    }
+
+    let parsedSeedBox = null;
+    if (hybridContrastMode && (mode === 'video_detection' || mode === 'video_tracking')) {
+      const boxTrimmed = hybridSeedBoxText.trim();
+      const secTrimmed = String(hybridSeedSec).trim();
+      if (secTrimmed !== '' && boxTrimmed === '') {
+        setError('Enter Start Seed Box (x1,y1,x2,y2) when Seed Sec is specified.');
+        return;
+      }
+      if (boxTrimmed !== '') {
+        const parts = boxTrimmed.split(',').map((s) => Number(s.trim()));
+        if (
+          parts.length !== 4 ||
+          parts.some((n) => !Number.isFinite(n)) ||
+          parts[2] <= parts[0] ||
+          parts[3] <= parts[1]
+        ) {
+          setError('Start Seed Box must be 4 numbers x1,y1,x2,y2 with x2 > x1 and y2 > y1.');
+          return;
+        }
+        parsedSeedBox = parts;
+      }
     }
 
     setSubmitting(true);
@@ -531,36 +569,52 @@ export default function VideoTrackingPage({
       if (mode === 'video_detection') {
         const videoPayload = {
           ...basePayload,
-          include_low_conf: includeLowConf,
-          include_faces: includeFaces,
-          include_hands: includeHands,
-          danger_highlight_enabled: dangerHighlightEnabled,
-          danger_priority_only: dangerHighlightEnabled ? dangerPriorityOnly : false,
-          smooth_danger_alerts: dangerHighlightEnabled ? smoothDangerAlerts : false,
-          associate_person_weapon: associatePersonWeapon,
+          include_low_conf: hybridContrastMode ? false : includeLowConf,
+          include_faces: hybridContrastMode ? false : includeFaces,
+          include_hands: hybridContrastMode ? false : includeHands,
+          danger_highlight_enabled: hybridContrastMode ? false : dangerHighlightEnabled,
+          danger_priority_only:
+            !hybridContrastMode && dangerHighlightEnabled ? dangerPriorityOnly : false,
+          smooth_danger_alerts:
+            !hybridContrastMode && dangerHighlightEnabled ? smoothDangerAlerts : false,
+          associate_person_weapon: hybridContrastMode ? false : associatePersonWeapon,
           object_color_enabled:
-            objectColorEnabled || colorFilterList.length > 0 || customHexColors.length > 0,
+            !hybridContrastMode &&
+            (objectColorEnabled || colorFilterList.length > 0 || customHexColors.length > 0),
+          hybrid_contrast_mode: hybridContrastMode,
         };
-        if (colorFilterList.length > 0) {
+        if (hybridContrastMode) {
+          videoPayload.hybrid_local_delta = Number(hybridLocalDelta);
+          videoPayload.hybrid_min_contrast = Number(hybridMinContrast);
+          videoPayload.hybrid_reacq_contrast = Number(hybridReacqContrast);
+          videoPayload.hybrid_yoloe_every = Number(hybridYoloeEvery);
+          videoPayload.hybrid_reacq_min_area = Number(hybridReacqMinArea);
+          if (parsedSeedBox !== null) {
+            videoPayload.seed_bbox = parsedSeedBox;
+            videoPayload.seed_sec =
+              String(hybridSeedSec).trim() !== '' ? Number(hybridSeedSec) : 0;
+          }
+        }
+        if (!hybridContrastMode && colorFilterList.length > 0) {
           videoPayload.color_filter = colorFilterList;
         }
-        if (customHexColors.length > 0) {
+        if (!hybridContrastMode && customHexColors.length > 0) {
           videoPayload.custom_hex_colors = customHexColors;
           if (Object.keys(customColorLabels).length > 0) {
             videoPayload.custom_color_labels = customColorLabels;
           }
         }
-        if (dangerHighlightEnabled && parsedWatchlist.length > 0) {
+        if (!hybridContrastMode && dangerHighlightEnabled && parsedWatchlist.length > 0) {
           videoPayload.danger_watchlist = parsedWatchlist;
         }
-        if (includeHands && selectedFingers.length > 0) {
+        if (!hybridContrastMode && includeHands && selectedFingers.length > 0) {
           videoPayload.selected_fingers = selectedFingers;
           videoPayload.selected_hand = selectedHand;
           videoPayload.draw_finger_trail = drawFingerTrail;
           videoPayload.only_open_fingers = onlyOpenFingers;
           videoPayload.show_folded_labels = showFoldedLabels;
         }
-        if (includeLowConf) {
+        if (!hybridContrastMode && includeLowConf) {
           videoPayload.low_conf_threshold = Number(lowConfThreshold);
         }
         queuedJob = await analyzeVideo(videoPayload);
@@ -571,40 +625,56 @@ export default function VideoTrackingPage({
           .filter(Boolean);
         const trackPayload = {
           ...basePayload,
-          include_low_conf: includeLowConf,
-          include_faces: includeFaces,
-          include_hands: includeHands,
-          danger_highlight_enabled: dangerHighlightEnabled,
-          danger_priority_only: dangerHighlightEnabled ? dangerPriorityOnly : false,
-          smooth_danger_alerts: dangerHighlightEnabled ? smoothDangerAlerts : false,
-          associate_person_weapon: associatePersonWeapon,
+          include_low_conf: hybridContrastMode ? false : includeLowConf,
+          include_faces: hybridContrastMode ? false : includeFaces,
+          include_hands: hybridContrastMode ? false : includeHands,
+          danger_highlight_enabled: hybridContrastMode ? false : dangerHighlightEnabled,
+          danger_priority_only:
+            !hybridContrastMode && dangerHighlightEnabled ? dangerPriorityOnly : false,
+          smooth_danger_alerts:
+            !hybridContrastMode && dangerHighlightEnabled ? smoothDangerAlerts : false,
+          associate_person_weapon: hybridContrastMode ? false : associatePersonWeapon,
           object_color_enabled:
-            objectColorEnabled || colorFilterList.length > 0 || customHexColors.length > 0,
+            !hybridContrastMode &&
+            (objectColorEnabled || colorFilterList.length > 0 || customHexColors.length > 0),
+          hybrid_contrast_mode: hybridContrastMode,
           draw_trajectories: drawTrajectories,
           trajectory_length: Number(trajectoryLength),
           track_buffer: Number(trackBuffer),
-          class_filter: classFilter.length > 0 ? classFilter : null,
+          class_filter: hybridContrastMode ? null : classFilter.length > 0 ? classFilter : null,
         };
-        if (colorFilterList.length > 0) {
+        if (hybridContrastMode) {
+          trackPayload.hybrid_local_delta = Number(hybridLocalDelta);
+          trackPayload.hybrid_min_contrast = Number(hybridMinContrast);
+          trackPayload.hybrid_reacq_contrast = Number(hybridReacqContrast);
+          trackPayload.hybrid_yoloe_every = Number(hybridYoloeEvery);
+          trackPayload.hybrid_reacq_min_area = Number(hybridReacqMinArea);
+          if (parsedSeedBox !== null) {
+            trackPayload.seed_bbox = parsedSeedBox;
+            trackPayload.seed_sec =
+              String(hybridSeedSec).trim() !== '' ? Number(hybridSeedSec) : 0;
+          }
+        }
+        if (!hybridContrastMode && colorFilterList.length > 0) {
           trackPayload.color_filter = colorFilterList;
         }
-        if (customHexColors.length > 0) {
+        if (!hybridContrastMode && customHexColors.length > 0) {
           trackPayload.custom_hex_colors = customHexColors;
           if (Object.keys(customColorLabels).length > 0) {
             trackPayload.custom_color_labels = customColorLabels;
           }
         }
-        if (dangerHighlightEnabled && parsedWatchlist.length > 0) {
+        if (!hybridContrastMode && dangerHighlightEnabled && parsedWatchlist.length > 0) {
           trackPayload.danger_watchlist = parsedWatchlist;
         }
-        if (includeHands && selectedFingers.length > 0) {
+        if (!hybridContrastMode && includeHands && selectedFingers.length > 0) {
           trackPayload.selected_fingers = selectedFingers;
           trackPayload.selected_hand = selectedHand;
           trackPayload.draw_finger_trail = drawFingerTrail;
           trackPayload.only_open_fingers = onlyOpenFingers;
           trackPayload.show_folded_labels = showFoldedLabels;
         }
-        if (includeLowConf) {
+        if (!hybridContrastMode && includeLowConf) {
           trackPayload.low_conf_threshold = Number(lowConfThreshold);
         }
         queuedJob = await trackVideo(trackPayload);
@@ -1147,9 +1217,139 @@ export default function VideoTrackingPage({
                 4. Special Modes
               </div>
               <div className="controls-grid" style={{ alignItems: 'center' }}>
-                <label className="checkbox-row" style={{ gridColumn: dangerHighlightEnabled ? 'span 1' : '1 / -1' }}>
+                <div style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: '6px', background: 'var(--bg-inset)', border: hybridContrastMode ? '1px solid #22d3ee' : '1px solid var(--border-subtle)' }}>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={hybridContrastMode}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setHybridContrastMode(checked);
+                        if (checked) {
+                          setDetectorModel('yoloe26s');
+                          setCustomClassesError('');
+                          if (!customClassesText.trim()) {
+                            setCustomClassesText('wheel');
+                          }
+                          if (!confTouched) {
+                            setConfThreshold(0.1);
+                          }
+                          if (frameStride === 1) {
+                            setFrameStride(3);
+                          }
+                          setIncludeFaces(false);
+                          setIncludeHands(false);
+                          setObjectColorEnabled(false);
+                          setColorFilterList([]);
+                          setCustomHexColors([]);
+                          setCustomColorLabels({});
+                          setDangerHighlightEnabled(false);
+                          setDangerPriorityOnly(false);
+                          setAssociatePersonWeapon(false);
+                        }
+                      }}
+                    />
+                    <span style={{ fontWeight: 600 }}>Hybrid Dark-Object Tracking (Beta)</span>
+                  </label>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)', paddingLeft: '24px' }}>
+                    Runs bidirectional YOLOE-26s + OpenCV local-contrast fallback for thin/edge-on rolling objects on light backgrounds.
+                  </span>
+
+                  {hybridContrastMode && (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
+                        gap: '8px',
+                        marginTop: '4px',
+                        paddingLeft: '24px',
+                      }}
+                    >
+                      <label className="field">
+                        <span className="field-label">Local Delta</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={100}
+                          value={hybridLocalDelta}
+                          onChange={(e) => setHybridLocalDelta(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Min Contrast</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={150}
+                          value={hybridMinContrast}
+                          onChange={(e) => setHybridMinContrast(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Re-acq Contrast</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={150}
+                          value={hybridReacqContrast}
+                          onChange={(e) => setHybridReacqContrast(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">YOLOE Every N Steps</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={30}
+                          value={hybridYoloeEvery}
+                          onChange={(e) => setHybridYoloeEvery(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Re-acq Min Area</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          max={10000}
+                          value={hybridReacqMinArea}
+                          onChange={(e) => setHybridReacqMinArea(Number(e.target.value))}
+                        />
+                      </label>
+                      <label className="field">
+                        <span className="field-label">Start Seed Sec (optional)</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={0}
+                          step={0.05}
+                          placeholder="Auto anchor"
+                          value={hybridSeedSec}
+                          onChange={(e) => setHybridSeedSec(e.target.value)}
+                        />
+                      </label>
+                      <label className="field" style={{ gridColumn: 'span 2' }}>
+                        <span className="field-label">Start Seed Box (optional x1,y1,x2,y2)</span>
+                        <input
+                          className="input mono"
+                          type="text"
+                          placeholder="Auto anchor or e.g. 120,40,185,115"
+                          value={hybridSeedBoxText}
+                          onChange={(e) => setHybridSeedBoxText(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                <label className="checkbox-row" style={{ gridColumn: dangerHighlightEnabled ? 'span 1' : '1 / -1', opacity: hybridContrastMode ? 0.5 : 1 }}>
                   <input
                     type="checkbox"
+                    disabled={hybridContrastMode}
                     checked={dangerHighlightEnabled}
                     onChange={(e) => {
                       const checked = e.target.checked;
@@ -1160,9 +1360,10 @@ export default function VideoTrackingPage({
                   <span>Mark watchlist items as Potential Danger (red)</span>
                 </label>
 
-                <label className="checkbox-row" style={{ gridColumn: '1 / -1' }}>
+                <label className="checkbox-row" style={{ gridColumn: '1 / -1', opacity: hybridContrastMode ? 0.5 : 1 }}>
                   <input
                     type="checkbox"
+                    disabled={hybridContrastMode}
                     checked={dangerPriorityOnly}
                     onChange={(e) => {
                       const checked = e.target.checked;
@@ -1202,10 +1403,11 @@ export default function VideoTrackingPage({
                   </>
                 )}
 
-                <div style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', gap: '4px', opacity: hybridContrastMode ? 0.5 : 1 }}>
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
+                      disabled={hybridContrastMode}
                       checked={associatePersonWeapon}
                       onChange={(e) => setAssociatePersonWeapon(e.target.checked)}
                     />
@@ -1216,9 +1418,10 @@ export default function VideoTrackingPage({
                   </span>
                 </div>
 
-                <label className="checkbox-row" style={{ gridColumn: '1 / -1' }}>
+                <label className="checkbox-row" style={{ gridColumn: '1 / -1', opacity: hybridContrastMode ? 0.5 : 1 }}>
                   <input
                     type="checkbox"
+                    disabled={hybridContrastMode}
                     checked={objectColorEnabled}
                     onChange={(e) => {
                       const checked = e.target.checked;
@@ -1430,18 +1633,20 @@ export default function VideoTrackingPage({
                   </div>
                 )}
 
-                <label className="checkbox-row">
+                <label className="checkbox-row" style={{ opacity: hybridContrastMode ? 0.5 : 1 }}>
                   <input
                     type="checkbox"
+                    disabled={hybridContrastMode}
                     checked={includeFaces}
                     onChange={(e) => setIncludeFaces(e.target.checked)}
                   />
                   <span>Detect faces (MediaPipe)</span>
                 </label>
 
-                <label className="checkbox-row">
+                <label className="checkbox-row" style={{ opacity: hybridContrastMode ? 0.5 : 1 }}>
                   <input
                     type="checkbox"
+                    disabled={hybridContrastMode}
                     checked={includeHands}
                     onChange={(e) => setIncludeHands(e.target.checked)}
                   />
@@ -2340,6 +2545,35 @@ export default function VideoTrackingPage({
                   </div>
                 </div>
               )}
+
+              {(activeReport.hybrid_tracking || activeJob?.hybrid_tracking) && (() => {
+                const ht = activeReport.hybrid_tracking || activeJob.hybrid_tracking;
+                const segText =
+                  Array.isArray(ht.lost_segments) && ht.lost_segments.length > 0
+                    ? ht.lost_segments.map((s) => `${s.start_s}s–${s.end_s}s`).join(', ')
+                    : 'None';
+                return (
+                  <div className="panel" style={{ background: 'var(--bg-inset)' }}>
+                    <div className="panel-header" style={{ marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+                      <h3 className="panel-title">Hybrid Dark-Object Tracking (Beta)</h3>
+                      <span className="tag mono">
+                        prompt: {ht.prompt} · anchor f{ht.anchor?.frame_idx} ({ht.anchor?.t_sec}s)
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                      <span className="pill pill-ok mono">YOLOE: {ht.yoloe_hits}</span>
+                      <span className="pill pill-warn mono">CV Fallback: {ht.cv_fallback_hits}</span>
+                      <span className="pill pill-accent mono">CV Re-acq: {ht.cv_reacq_hits}</span>
+                      <span className="pill pill-danger mono">Lost: {ht.lost_sampled}</span>
+                      <span className="pill pill-accent mono">% Tracked: {ht.tracked_pct_sampled}%</span>
+                      <span className="tag mono">Lost Segments: {segText}</span>
+                    </div>
+                    <div className="mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                      Box legend: green = YOLOE · orange = CV_FALLBACK · magenta = CV_REACQ · cyan = INTERP ({ht.interpolated_frames}f) · red = OFF_FRAME / LOST
+                    </div>
+                  </div>
+                );
+              })()}
 
               {Array.isArray(activeReport.person_weapon_associations) &&
                 activeReport.person_weapon_associations.length > 0 && (

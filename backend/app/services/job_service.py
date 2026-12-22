@@ -20,6 +20,7 @@ from app.core.model_manager import ModelManager, get_model_manager
 from app.schemas.target_tracking import TargetTrackingRequest
 from app.schemas.tracking import VideoTrackingRequest
 from app.schemas.video import JobType, VideoAnalysisRequest, VideoJobListResponse, VideoJobResponse
+from app.services.hybrid_single_object_service import HybridSingleObjectService
 from app.services.report_service import ReportService
 from app.services.storage_service import StorageService
 from app.services.target_tracking_service import TargetTrackingService
@@ -63,6 +64,12 @@ class JobService:
             storage_service=self._storage,
             report_service=self._reports,
         )
+        self._hybrid_service = HybridSingleObjectService(
+            settings=settings,
+            model_manager=model_manager,
+            storage_service=self._storage,
+            report_service=self._reports,
+        )
         self._processor = processor or self._video_service.process_video_job
 
         self._lock = threading.Lock()
@@ -73,8 +80,30 @@ class JobService:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="visiontrack-video")
         self._shutdown_called = False
 
+    @staticmethod
+    def _validate_hybrid_request(request: VideoAnalysisRequest | VideoTrackingRequest) -> None:
+        if (
+            request.include_faces
+            or request.include_hands
+            or request.object_color_enabled
+            or request.color_filter
+            or request.custom_hex_colors
+        ):
+            raise BadRequestError(
+                "Hybrid Dark-Object Tracking (Beta) cannot be combined with MediaPipe or Colour Filter overlays."
+            )
+
     def submit_video_job(self, request: VideoAnalysisRequest) -> VideoJobResponse:
         """Validate target video media and enqueue a background detection job."""
+        if request.hybrid_contrast_mode:
+            self._validate_hybrid_request(request)
+            return self._enqueue_job(
+                request=request,
+                job_type="video_detection",
+                processor=lambda req, **kw: self._hybrid_service.process_hybrid_job(
+                    req, job_type="video_detection", **kw
+                ),
+            )
         return self._enqueue_job(
             request=request,
             job_type="video_detection",
@@ -83,6 +112,15 @@ class JobService:
 
     def submit_tracking_job(self, request: VideoTrackingRequest) -> VideoJobResponse:
         """Validate target video media and enqueue a ByteTrack multi-object tracking job."""
+        if request.hybrid_contrast_mode:
+            self._validate_hybrid_request(request)
+            return self._enqueue_job(
+                request=request,
+                job_type="video_tracking",
+                processor=lambda req, **kw: self._hybrid_service.process_hybrid_job(
+                    req, job_type="video_tracking", **kw
+                ),
+            )
         return self._enqueue_job(
             request=request,
             job_type="video_tracking",
@@ -274,6 +312,7 @@ class JobService:
             "smooth_danger_alerts": outcome.smooth_danger_alerts,
             "person_weapon_associations": list(outcome.person_weapon_associations),
             "person_source": outcome.person_source,
+            "hybrid_tracking": outcome.hybrid_tracking,
             "stage_timings_ms": dict(outcome.stage_timings_ms),
             "tracker_config": dict(outcome.tracker_config),
             "diagnostics": outcome.diagnostics,

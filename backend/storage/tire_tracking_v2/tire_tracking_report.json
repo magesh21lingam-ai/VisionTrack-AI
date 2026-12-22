@@ -1,0 +1,119 @@
+{
+  "video": "C:\\Users\\Magesh\\Downloads\\WhatsApp Video 2026-12-22 at 12.40.12 PM.mp4",
+  "weights": "yoloe-26s-seg.pt",
+  "meta": {
+    "w": 848,
+    "h": 480,
+    "fps": 25.0,
+    "total_frames": 4553,
+    "duration_s": 182.12
+  },
+  "config": {
+    "video": null,
+    "weights": null,
+    "out_dir": "storage/tire_tracking_v2",
+    "prompt": "wheel",
+    "conf": 0.1,
+    "reacq_conf": 0.12,
+    "imgsz": 640,
+    "stride": 3,
+    "yoloe_every": 3,
+    "seed_sec": null,
+    "seed_bbox": null,
+    "pick_roi": false,
+    "min_area": 10,
+    "reacq_min_area": 28,
+    "local_delta": 20.0,
+    "min_contrast": 28.0,
+    "reacq_contrast": 38.0,
+    "global_after_missed": 5
+  },
+  "anchor": {
+    "frame_idx": 3875,
+    "t_sec": 155.0,
+    "box": [
+      269,
+      284,
+      332,
+      353
+    ],
+    "conf": 0.416
+  },
+  "counts": {
+    "sampled_frames": 1519,
+    "yoloe_hits": 58,
+    "cv_fallback_hits": 1398,
+    "cv_reacq_hits": 6,
+    "lost_sampled": 57,
+    "interpolated_frames": 2889,
+    "tracked_pct_sampled": 96.2
+  },
+  "lost_segments": [
+    {
+      "start_s": 4.8,
+      "end_s": 5.76
+    },
+    {
+      "start_s": 6.0,
+      "end_s": 6.0
+    },
+    {
+      "start_s": 6.24,
+      "end_s": 6.24
+    },
+    {
+      "start_s": 6.48,
+      "end_s": 6.84
+    },
+    {
+      "start_s": 7.2,
+      "end_s": 7.2
+    },
+    {
+      "start_s": 7.92,
+      "end_s": 8.16
+    },
+    {
+      "start_s": 8.4,
+      "end_s": 8.52
+    },
+    {
+      "start_s": 10.8,
+      "end_s": 10.8
+    },
+    {
+      "start_s": 11.04,
+      "end_s": 11.04
+    },
+    {
+      "start_s": 27.84,
+      "end_s": 29.4
+    },
+    {
+      "start_s": 72.84,
+      "end_s": 73.44
+    },
+    {
+      "start_s": 73.68,
+      "end_s": 74.04
+    },
+    {
+      "start_s": 74.76,
+      "end_s": 75.0
+    },
+    {
+      "start_s": 115.2,
+      "end_s": 115.68
+    },
+    {
+      "start_s": 174.0,
+      "end_s": 174.12
+    }
+  ],
+  "wall_time_s": 185.6,
+  "outputs": {
+    "video": "storage\\tire_tracking_v2\\tracked_tire_v2.mp4",
+    "json": "storage\\tire_tracking_v2\\tire_tracking_report.json",
+    "summary": "storage\\tire_tracking_v2\\summary.txt"
+  }
+}

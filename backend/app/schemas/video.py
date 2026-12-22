@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.detection import (
+    BoundingBox,
     DetectionItem,
     DetectorModel,
     SupportedColor,
@@ -43,6 +44,36 @@ SUPPORTED_OBJECT_COLORS: tuple[SupportedColor, ...] = (
 )
 _SUPPORTED_COLOR_SET: frozenset[str] = frozenset(SUPPORTED_OBJECT_COLORS)
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def normalize_seed_bbox(value: Any) -> BoundingBox | None:
+    """Normalize dict, `[x1,y1,x2,y2]` list, or `'x1,y1,x2,y2'` string into validated BoundingBox."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, BoundingBox):
+        box = value
+    elif isinstance(value, str):
+        parts = [float(p.strip()) for p in value.split(",") if p.strip()]
+        if len(parts) != 4:
+            raise ValueError("seed_bbox string must contain 4 numbers: x1,y1,x2,y2.")  # noqa: TRY004
+        box = BoundingBox(x1=parts[0], y1=parts[1], x2=parts[2], y2=parts[3])
+    elif isinstance(value, (list, tuple)):
+        if len(value) != 4:
+            raise ValueError("seed_bbox list must contain 4 numbers: [x1, y1, x2, y2].")  # noqa: TRY004
+        box = BoundingBox(
+            x1=float(value[0]),
+            y1=float(value[1]),
+            x2=float(value[2]),
+            y2=float(value[3]),
+        )
+    elif isinstance(value, dict):
+        box = BoundingBox.model_validate(value)
+    else:
+        raise ValueError("seed_bbox must be a BoundingBox object, 4-element list, or CSV string.")  # noqa: TRY004
+
+    if box.x2 <= box.x1 or box.y2 <= box.y1:
+        raise ValueError("seed_bbox must satisfy x2 > x1 and y2 > y1.")
+    return box
 
 
 def normalize_custom_hex_colors(value: Any) -> list[str]:
@@ -330,6 +361,30 @@ class VideoAnalysisRequest(BaseModel):
         le=0.95,
         description="Minimum score in [0.05, 0.95] required to link a weapon to a person track.",
     )
+    hybrid_contrast_mode: bool = Field(
+        default=False,
+        description="When True, run opt-in bidirectional YOLOE + OpenCV local-contrast dark-object tracker.",
+    )
+    hybrid_reacq_conf: float = Field(default=0.12, ge=0.05, le=0.95)
+    hybrid_yoloe_every: int = Field(default=3, ge=1, le=30)
+    hybrid_local_delta: float = Field(default=20.0, ge=1.0, le=100.0)
+    hybrid_min_contrast: float = Field(default=28.0, ge=1.0, le=150.0)
+    hybrid_reacq_contrast: float = Field(default=38.0, ge=1.0, le=150.0)
+    hybrid_min_area: int = Field(default=10, ge=1, le=10000)
+    hybrid_reacq_min_area: int = Field(default=28, ge=1, le=10000)
+    hybrid_global_after_missed: int = Field(default=2, ge=1, le=60)
+    hybrid_ignore_top_frac: float = Field(default=0.15, ge=0.0, le=0.50)
+    hybrid_exclude_sky_horizon: bool = Field(default=True)
+    hybrid_sky_margin_frac: float = Field(default=0.08, ge=0.0, le=0.35)
+    hybrid_skip_top_start_s: float = Field(default=0.0, ge=0.0, le=60.0)
+    hybrid_anchor_skip_start_s: float | None = Field(default=None, ge=0.0, le=120.0)
+    seed_sec: float | None = Field(default=None, ge=0.0)
+    seed_bbox: BoundingBox | None = None
+
+    @field_validator("seed_bbox", mode="before")
+    @classmethod
+    def _normalize_seed_bbox(cls, value: Any) -> BoundingBox | None:
+        return normalize_seed_bbox(value)
 
     @field_validator("custom_hex_colors", mode="before")
     @classmethod
@@ -358,6 +413,13 @@ class VideoAnalysisRequest(BaseModel):
 
     @model_validator(mode="after")
     def _check_detector(self) -> VideoAnalysisRequest:
+        if self.hybrid_contrast_mode:
+            if not self.custom_classes:
+                self.custom_classes = ["wheel"]
+            self.detector_model = "yoloe26s"
+            self.include_low_conf = False
+            if self.seed_sec is not None and self.seed_bbox is None:
+                raise ValueError("seed_bbox is required when seed_sec is specified.")
         validate_detector_selection(self.detector_model, self.custom_classes)
         effective_conf = self.conf_threshold if self.conf_threshold is not None else 0.25
         if self.include_low_conf and self.low_conf_threshold >= effective_conf:
@@ -494,6 +556,7 @@ class VideoJobResponse(BaseModel):
     smooth_danger_alerts: bool = False
     person_weapon_associations: list[dict[str, Any]] = Field(default_factory=list)
     person_source: Literal["primary_detector", "yolo26n_sequential_pass", "none"] = "none"
+    hybrid_tracking: dict[str, Any] | None = None
     stage_timings_ms: dict[str, float] = Field(default_factory=dict)
     tracker_config: dict[str, Any] = Field(default_factory=dict)
     diagnostics: str | None = None

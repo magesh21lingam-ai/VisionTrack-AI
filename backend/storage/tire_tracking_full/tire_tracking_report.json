@@ -1,0 +1,142 @@
+{
+  "video": "C:\\Users\\Magesh\\Downloads\\WhatsApp Video 2026-12-22 at 12.40.12 PM.mp4",
+  "weights": "yoloe-26s-seg.pt",
+  "meta": {
+    "w": 848,
+    "h": 480,
+    "fps": 25.0,
+    "total_frames": 4553,
+    "duration_s": 182.12
+  },
+  "config": {
+    "video": null,
+    "weights": null,
+    "out_dir": "storage/tire_tracking_full",
+    "prompt": "wheel",
+    "conf": 0.1,
+    "reacq_conf": 0.12,
+    "imgsz": 640,
+    "stride": 3,
+    "yoloe_every": 3,
+    "seed_sec": null,
+    "seed_bbox": null,
+    "pick_roi": false,
+    "min_area": 16,
+    "local_delta": 26.0,
+    "abs_delta": 18.0,
+    "min_contrast": 30.0,
+    "max_cv_missed": 15,
+    "reacq_missed": 6
+  },
+  "anchor": {
+    "frame_idx": 3875,
+    "t_sec": 155.0,
+    "box": [
+      269,
+      284,
+      332,
+      353
+    ],
+    "conf": 0.416
+  },
+  "counts": {
+    "sampled_frames": 1519,
+    "yoloe_hits": 61,
+    "cv_fallback_hits": 683,
+    "lost_sampled": 775,
+    "interpolated_frames": 1445,
+    "tracked_pct_sampled": 49.0
+  },
+  "lost_segments": [
+    {
+      "start_s": 0.0,
+      "end_s": 11.64
+    },
+    {
+      "start_s": 12.0,
+      "end_s": 12.12
+    },
+    {
+      "start_s": 14.16,
+      "end_s": 15.0
+    },
+    {
+      "start_s": 15.48,
+      "end_s": 15.72
+    },
+    {
+      "start_s": 15.96,
+      "end_s": 17.28
+    },
+    {
+      "start_s": 17.76,
+      "end_s": 17.76
+    },
+    {
+      "start_s": 18.12,
+      "end_s": 18.96
+    },
+    {
+      "start_s": 19.44,
+      "end_s": 20.04
+    },
+    {
+      "start_s": 25.68,
+      "end_s": 58.68
+    },
+    {
+      "start_s": 59.88,
+      "end_s": 59.88
+    },
+    {
+      "start_s": 60.24,
+      "end_s": 60.24
+    },
+    {
+      "start_s": 74.52,
+      "end_s": 115.68
+    },
+    {
+      "start_s": 117.24,
+      "end_s": 117.24
+    },
+    {
+      "start_s": 123.96,
+      "end_s": 123.96
+    },
+    {
+      "start_s": 124.8,
+      "end_s": 125.04
+    },
+    {
+      "start_s": 125.28,
+      "end_s": 125.28
+    },
+    {
+      "start_s": 134.76,
+      "end_s": 134.76
+    },
+    {
+      "start_s": 172.8,
+      "end_s": 172.8
+    },
+    {
+      "start_s": 173.88,
+      "end_s": 174.36
+    },
+    {
+      "start_s": 174.72,
+      "end_s": 174.72
+    },
+    {
+      "start_s": 182.04,
+      "end_s": 182.04
+    }
+  ],
+  "wall_time_s": 283.2,
+  "outputs": {
+    "video": "storage\\tire_tracking_full\\tracked_tire_full.mp4",
+    "json": "storage\\tire_tracking_full\\tire_tracking_report.json",
+    "summary": "storage\\tire_tracking_full\\summary.txt"
+  }
+}
